@@ -101,7 +101,8 @@ const ALLOWED_UI_MODULE_KEYS = new Set([
   'claudeUxCodeFold',
   'claudeUxFileReveal',
   'claudeUxOverviewPanel',
-  'claudeUxFileCards'
+  'claudeUxFileCards',
+  'claudeUxAutoZhTitle'
 ]);
 const VALID_CJK_SCALES = new Set(['94.5', '95', '100']);
 const LONG_PASTE_MIN_CHARS = 1000;
@@ -4448,6 +4449,167 @@ function getSafePluginDocRoots(configDir = path.join(HOME, '.gemini', 'config'))
   return roots;
 }
 
+const TITLE_TRANSLATE_MAX_CHARS = 200;
+const TITLE_TRANSLATE_CACHE_MAX = 256;
+// 单翻译源超时控制在 4.5s，确保三路降级总耗时低于前端 18s RPC 超时
+const TITLE_TRANSLATE_TIMEOUT_MS = 4500;
+const TITLE_TRANSLATE_TARGET_RE = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,4})?$/;
+const TITLE_TRANSLATE_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const titleTranslateCache = new Map();
+
+export function clearTitleTranslateCache() {
+  titleTranslateCache.clear();
+}
+
+function sanitizeTranslatedTitle(raw, sourceText, targetLang) {
+  let s = String(raw || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (!s) return '';
+  if (
+    /^MYMEMORY WARNING:/i.test(s) ||
+    /PLEASE SELECT TWO DISTINCT LANGUAGES/i.test(s) ||
+    /QUERY LENGTH LIMIT EXCEEDED/i.test(s)
+  ) {
+    return '';
+  }
+  const quotePairs = [
+    ['"', '"'],
+    ["'", "'"],
+    ['“', '”'],
+    ['「', '」'],
+    ['『', '』']
+  ];
+  for (const [open, close] of quotePairs) {
+    if (s.length >= 2 && s.startsWith(open) && s.endsWith(close)) {
+      s = s.slice(open.length, s.length - close.length).trim();
+    }
+  }
+  if (!s.endsWith('...')) {
+    s = s.replace(/[。.]+$/u, '').trim();
+  }
+  if (s.length > 120) s = s.slice(0, 120).trim();
+  if (!s) return '';
+  if (/^zh(?:$|[-_])/i.test(targetLang) && !/[\u4e00-\u9fff]/.test(s)) return '';
+  if (s.toLowerCase() === String(sourceText || '').trim().toLowerCase()) return '';
+  return s;
+}
+
+async function fetchJsonWithTimeout(fetchImpl, url, timeoutMs = TITLE_TRANSLATE_TIMEOUT_MS) {
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  let timer = null;
+  if (controller && timeoutMs > 0) {
+    timer = setTimeout(() => {
+      try {
+        controller.abort();
+      } catch {}
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+  }
+  try {
+    const res = await fetchImpl(url, {
+      method: 'GET',
+      headers: {
+        'User-Agent': TITLE_TRANSLATE_UA,
+        Accept: 'application/json, text/plain, */*'
+      },
+      signal: controller ? controller.signal : undefined
+    });
+    if (!res || !res.ok) return null;
+    const text = await res.text();
+    if (!text || text.trimStart().startsWith('<')) return null;
+    return JSON.parse(text);
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function translateConversationTitle(payload = {}, opts = {}) {
+  const rawText = typeof payload?.text === 'string' ? payload.text : '';
+  const text = rawText.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  if (!text) return { ok: false, error: 'empty_text' };
+  if (text.length > TITLE_TRANSLATE_MAX_CHARS) return { ok: false, error: 'text_too_long' };
+  const rawLang = typeof payload?.targetLang === 'string' && payload.targetLang.trim() ? payload.targetLang.trim() : 'zh-CN';
+  if (!TITLE_TRANSLATE_TARGET_RE.test(rawLang)) return { ok: false, error: 'invalid_target_lang' };
+  const targetLang = rawLang;
+
+  const cacheKey = `${targetLang}|${text}`;
+  if (titleTranslateCache.has(cacheKey)) {
+    const cached = titleTranslateCache.get(cacheKey);
+    titleTranslateCache.delete(cacheKey);
+    titleTranslateCache.set(cacheKey, cached);
+    return { ok: true, translated: cached.translated, provider: cached.provider, cached: true };
+  }
+
+  const fetchImpl = typeof opts.fetchImpl === 'function' ? opts.fetchImpl : globalThis.fetch;
+  if (typeof fetchImpl !== 'function') return { ok: false, error: 'fetch_unavailable' };
+  const timeoutMs =
+    Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0
+      ? Number(opts.timeoutMs)
+      : TITLE_TRANSLATE_TIMEOUT_MS;
+  const q = encodeURIComponent(text);
+  const tl = encodeURIComponent(targetLang);
+
+  const providers = [
+    {
+      name: 'google-clients5',
+      url: `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${tl}&q=${q}`,
+      parse(data) {
+        if (!Array.isArray(data)) return '';
+        if (typeof data[0] === 'string') {
+          return data.filter((item) => typeof item === 'string').join('');
+        }
+        if (Array.isArray(data[0])) {
+          return data.map((row) => (Array.isArray(row) && typeof row[0] === 'string' ? row[0] : '')).join('');
+        }
+        return '';
+      }
+    },
+    {
+      name: 'google-gtx',
+      url: `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${tl}&dt=t&q=${q}`,
+      parse(data) {
+        if (!Array.isArray(data) || !Array.isArray(data[0])) return '';
+        return data[0].map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : '')).join('');
+      }
+    },
+    {
+      name: 'mymemory',
+      url: `https://api.mymemory.translated.net/get?q=${q}&langpair=en|${tl}`,
+      parse(data) {
+        if (!data || Number(data.responseStatus) !== 200 || data.quotaFinished) return '';
+        return typeof data?.responseData?.translatedText === 'string' ? data.responseData.translatedText : '';
+      }
+    }
+  ];
+
+  for (const p of providers) {
+    const data = await fetchJsonWithTimeout(fetchImpl, p.url, timeoutMs);
+    if (!data) continue;
+    let candidate = '';
+    try {
+      candidate = p.parse(data);
+    } catch {
+      candidate = '';
+    }
+    const cleaned = sanitizeTranslatedTitle(candidate, text, targetLang);
+    if (cleaned) {
+      if (titleTranslateCache.size >= TITLE_TRANSLATE_CACHE_MAX) {
+        const oldestKey = titleTranslateCache.keys().next().value;
+        if (oldestKey !== undefined) titleTranslateCache.delete(oldestKey);
+      }
+      titleTranslateCache.set(cacheKey, { translated: cleaned, provider: p.name });
+      return { ok: true, translated: cleaned, provider: p.name };
+    }
+  }
+
+  return { ok: false, error: 'translate_failed' };
+}
+
 export async function handleProjectRpcRequest(rawPayload, callerEntry = null, rpcOpts = {}) {
   let req;
   try {
@@ -4547,6 +4709,10 @@ export async function handleProjectRpcRequest(rawPayload, callerEntry = null, rp
     }
     if (action === 'getOverviewSnapshot') {
       const result = await collectOverviewSnapshotAsync(payload);
+      return { reqId, result };
+    }
+    if (action === 'translateTitle') {
+      const result = await translateConversationTitle(payload);
       return { reqId, result };
     }
     if (action === 'revealFile') {
