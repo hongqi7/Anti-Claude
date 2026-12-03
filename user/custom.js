@@ -371,6 +371,750 @@
     }
   }
 
+  /* ---- Conversation `正在工作 / Working` (`[data-testid="agent-loading"]`) 3D Dotted Ribbon Orb ----
+   * Inline 20px monochrome 2D-canvas spherical wave-sash indicator (`composing` / "Thinking…." geometry),
+   * sharing a single rAF clock, pausing offscreen / hidden tabs, freezing at representative frame t=0.6
+   * under `prefers-reduced-motion: reduce`, and unmounting immediately when generation finishes. */
+  const ORB_CSS_SIZE = 20;
+  const ORB_SPEED = 3.12;
+  const ORB_LANES = 10;
+  const ORB_SEGS = 20;
+  const ORB_GHOST_N = 8;
+  const ORB_RS = Math.pow(ORB_CSS_SIZE / 300, 0.6);
+  const ORB_R_BASE = 1.1 * 1.073;
+  const ORB_R_DEPTH = 1.7 * 1.073;
+  const ORB_R_MIN = 0.3;
+  const ORB_GHOST_DIRS = (() => {
+    const out = [];
+    const golden = Math.PI * (3 - Math.sqrt(5));
+    for (let i = 0; i < ORB_GHOST_N; i++) {
+      const y = 1 - (2 * (i + 0.5)) / ORB_GHOST_N;
+      const rad = Math.sqrt(Math.max(0, 1 - y * y));
+      const a = i * golden;
+      out.push([rad * Math.cos(a), y, rad * Math.sin(a)]);
+    }
+    return out;
+  })();
+  const ORB_SEG_TRIG = (() => {
+    const out = [];
+    for (let k = 0; k < ORB_SEGS; k++) {
+      const a = (k / ORB_SEGS) * Math.PI * 2;
+      out.push([a, Math.cos(a), Math.sin(a)]);
+    }
+    return out;
+  })();
+
+  const thinkingOrbEntries = new Map(); // hostEl -> { slot, canvas, ctx, dpr, visible, lastDark, staticPainted }
+  let thinkingOrbRaf = 0;
+  let thinkingOrbIo = null;
+  let thinkingOrbListenersBound = false;
+  let thinkingOrbReducedMq = null;
+
+  function resolveThinkingOrbDark() {
+    const docEl = document.documentElement;
+    if (docEl) {
+      const mode = docEl.getAttribute('data-ag-theme-mode') || docEl.getAttribute('data-theme');
+      if (mode === 'dark') return true;
+      if (mode === 'light') return false;
+      if (docEl.classList && docEl.classList.contains('dark')) return true;
+    }
+    const body = document.body;
+    if (body && body.classList) {
+      if (body.classList.contains('dark') || body.classList.contains('theme-dark')) return true;
+      if (body.classList.contains('light')) return false;
+    }
+    try {
+      if (typeof window.matchMedia === 'function') {
+        return window.matchMedia('(prefers-color-scheme: dark)').matches;
+      }
+    } catch {}
+    return false;
+  }
+
+  function isThinkingOrbReducedMotion() {
+    try {
+      if (!thinkingOrbReducedMq && typeof window.matchMedia === 'function') {
+        thinkingOrbReducedMq = window.matchMedia('(prefers-reduced-motion: reduce)');
+      }
+      return Boolean(thinkingOrbReducedMq && thinkingOrbReducedMq.matches);
+    } catch {
+      return false;
+    }
+  }
+
+  function paintThinkingOrbFrame(ctx, dpr, tSec, dark) {
+    const size = ORB_CSS_SIZE;
+    const cx = size / 2;
+    const cy = size / 2;
+    const R = (size / 2) * 0.78;
+    const st = Math.sin(0.3);
+    const ct = Math.cos(0.3);
+    const vy = Math.cos(0.55);
+    const vz = Math.sin(0.55);
+    const ny = -vz;
+    const nz = vy;
+
+    const dots = [];
+    for (let i = 0; i < ORB_GHOST_N; i++) {
+      const d = ORB_GHOST_DIRS[i];
+      const gx = d[0] * R;
+      const gy = d[1] * R;
+      const gz = d[2] * R;
+      const y1 = gy * ct - gz * st;
+      const z2 = gy * st + gz * ct;
+      const depth = (z2 / R + 1) / 2;
+      dots.push({
+        x: cx + gx,
+        y: cy - y1,
+        z: z2,
+        r: Math.max(ORB_R_MIN, 0.8 * ORB_RS),
+        white: 0.78,
+        a: 0.1 + 0.22 * depth
+      });
+    }
+
+    const halfLane = (ORB_LANES - 1) / 2;
+    for (let w = 0; w < ORB_LANES; w++) {
+      const laneOff = (w - halfLane) * 0.075;
+      const edge = Math.abs(w - halfLane) / halfLane;
+      const edgeScale = 1 - 0.25 * edge;
+      const edgeWhite = 0.18 * edge;
+      for (let k = 0; k < ORB_SEGS; k++) {
+        const trig = ORB_SEG_TRIG[k];
+        const a = trig[0];
+        const ca = trig[1];
+        const sa = trig[2];
+        const wob = 0.16 * Math.sin(a * 3 - tSec * 1.7 + w * 0.22) + 0.07 * Math.sin(a * 5 + tSec * 1.1);
+        const off = laneOff + wob;
+        const rx = ca;
+        const ry = vy * sa + ny * off;
+        const rz = vz * sa + nz * off;
+        const invL = R / Math.sqrt(rx * rx + ry * ry + rz * rz);
+        const sx = rx * invL;
+        const sy = ry * invL;
+        const sz = rz * invL;
+        const y1 = sy * ct - sz * st;
+        const zr = sy * st + sz * ct;
+        const depth = (zr / R + 1) / 2;
+        const alpha = 0.4 + 0.6 * depth;
+        if (alpha < 0.02) continue;
+        dots.push({
+          x: cx + sx,
+          y: cy - y1,
+          z: zr,
+          r: Math.max(ORB_R_MIN, (ORB_R_BASE + ORB_R_DEPTH * depth) * edgeScale * ORB_RS),
+          white: 0.52 - 0.44 * depth + edgeWhite,
+          a: alpha
+        });
+      }
+    }
+
+    dots.sort((a, b) => a.z - b.z);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, size, size);
+    /* Match `.ag-folder-orbit` / `.ag-orbit-dots` official two-tone blue ramp:
+       - Light: near `#2F75C3` (47, 117, 195) -> far `#7BAEE6` (123, 174, 230)
+       - Dark:  near `#78A9FF` (120, 169, 255) -> far `#2F71E3` (47, 113, 227) */
+    const nr = dark ? 120 : 47;
+    const ng = dark ? 169 : 117;
+    const nb = dark ? 255 : 195;
+    const fr = dark ? 47 : 123;
+    const fg = dark ? 113 : 174;
+    const fb = dark ? 227 : 230;
+    for (let i = 0; i < dots.length; i++) {
+      const d = dots[i];
+      const tRamp = d.white <= 0.08 ? 0 : d.white >= 0.78 ? 1 : (d.white - 0.08) / 0.7;
+      const rCol = Math.round(nr + (fr - nr) * tRamp);
+      const gCol = Math.round(ng + (fg - ng) * tRamp);
+      const bCol = Math.round(nb + (fb - nb) * tRamp);
+      ctx.fillStyle = `rgba(${rCol},${gCol},${bCol},${d.a})`;
+      ctx.beginPath();
+      ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function stopThinkingOrbLoop() {
+    if (thinkingOrbRaf && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(thinkingOrbRaf);
+    }
+    thinkingOrbRaf = 0;
+  }
+
+  function updateThinkingOrbLoopState() {
+    if (disposed || !thinkingOrbEntries.size || document.visibilityState === 'hidden') {
+      stopThinkingOrbLoop();
+      return;
+    }
+    const dark = resolveThinkingOrbDark();
+    if (isThinkingOrbReducedMotion()) {
+      stopThinkingOrbLoop();
+      for (const entry of thinkingOrbEntries.values()) {
+        if (!entry.staticPainted || entry.lastDark !== dark) {
+          paintThinkingOrbFrame(entry.ctx, entry.dpr, 0.6, dark);
+          entry.lastDark = dark;
+          entry.staticPainted = true;
+        }
+      }
+      return;
+    }
+    let anyVisible = false;
+    for (const entry of thinkingOrbEntries.values()) {
+      entry.staticPainted = false;
+      if (entry.visible) anyVisible = true;
+    }
+    if (!anyVisible) {
+      stopThinkingOrbLoop();
+      return;
+    }
+    if (!thinkingOrbRaf && typeof requestAnimationFrame === 'function') {
+      thinkingOrbRaf = requestAnimationFrame(thinkingOrbTick);
+    }
+  }
+
+  const ACTIVE_THINKING_LABEL_RE = /^(?:Thinking(?:\s+for\s+\S+|\s+\d+\S*|\.{2,3}|…)?|正在思考(?:\s*\S+|\.{2,3}|…)?)$/i;
+  function isActiveThinkingTriggerEl(el) {
+    if (!el || !el.isConnected) return false;
+    const raw = String(el.textContent || '').trim();
+    return ACTIVE_THINKING_LABEL_RE.test(raw);
+  }
+
+  function thinkingOrbTick() {
+    thinkingOrbRaf = 0;
+    if (disposed || !thinkingOrbEntries.size || document.visibilityState === 'hidden' || isThinkingOrbReducedMotion()) {
+      updateThinkingOrbLoopState();
+      return;
+    }
+    const nowSec = ((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) / 1000) * ORB_SPEED;
+    const dark = resolveThinkingOrbDark();
+    let anyVisible = false;
+    for (const [hostEl, entry] of thinkingOrbEntries) {
+      const expiredThinking = entry.kind === 'thinking' && !isActiveThinkingTriggerEl(hostEl);
+      if (!hostEl.isConnected || !entry.canvas.isConnected || expiredThinking) {
+        if (thinkingOrbIo) {
+          try {
+            thinkingOrbIo.unobserve(entry.canvas);
+          } catch {}
+        }
+        if (expiredThinking && entry.slot && entry.slot.isConnected) {
+          entry.slot.remove();
+        }
+        thinkingOrbEntries.delete(hostEl);
+        continue;
+      }
+      if (!entry.visible) continue;
+      anyVisible = true;
+      const dpr = Math.min(2, (typeof window !== 'undefined' && window.devicePixelRatio) || 1);
+      if (dpr !== entry.dpr) {
+        entry.dpr = dpr;
+        entry.canvas.width = Math.round(ORB_CSS_SIZE * dpr);
+        entry.canvas.height = Math.round(ORB_CSS_SIZE * dpr);
+      }
+      paintThinkingOrbFrame(entry.ctx, entry.dpr, nowSec, dark);
+      entry.lastDark = dark;
+    }
+    if (!thinkingOrbEntries.size || !anyVisible) {
+      if (!thinkingOrbEntries.size) unbindThinkingOrbGlobalListeners();
+      return;
+    }
+    thinkingOrbRaf = requestAnimationFrame(thinkingOrbTick);
+  }
+
+  function onThinkingOrbEnvChange() {
+    updateThinkingOrbLoopState();
+  }
+
+  function bindThinkingOrbGlobalListeners() {
+    if (thinkingOrbListenersBound) return;
+    thinkingOrbListenersBound = true;
+    document.addEventListener('visibilitychange', onThinkingOrbEnvChange);
+    try {
+      if (!thinkingOrbReducedMq && typeof window.matchMedia === 'function') {
+        thinkingOrbReducedMq = window.matchMedia('(prefers-reduced-motion: reduce)');
+      }
+      if (thinkingOrbReducedMq && typeof thinkingOrbReducedMq.addEventListener === 'function') {
+        thinkingOrbReducedMq.addEventListener('change', onThinkingOrbEnvChange);
+      }
+    } catch {}
+  }
+
+  function unbindThinkingOrbGlobalListeners() {
+    if (!thinkingOrbListenersBound) return;
+    thinkingOrbListenersBound = false;
+    document.removeEventListener('visibilitychange', onThinkingOrbEnvChange);
+    try {
+      if (thinkingOrbReducedMq && typeof thinkingOrbReducedMq.removeEventListener === 'function') {
+        thinkingOrbReducedMq.removeEventListener('change', onThinkingOrbEnvChange);
+      }
+    } catch {}
+  }
+
+  function syncAgentLoadingOrbs() {
+    if (disposed || !FEAT.runningTimer) {
+      teardownThinkingOrbs();
+      return;
+    }
+    const hostSpecs = [];
+    const seenHosts = new Set();
+    for (const el of document.querySelectorAll('[data-testid="agent-loading"]')) {
+      seenHosts.add(el);
+      hostSpecs.push({ el, kind: 'loading' });
+    }
+    for (const btn of document.querySelectorAll('button[data-testid="thinking-collapsible-trigger"]')) {
+      if (seenHosts.has(btn) || !isActiveThinkingTriggerEl(btn)) continue;
+      seenHosts.add(btn);
+      hostSpecs.push({ el: btn, kind: 'thinking' });
+    }
+    for (const row of document.querySelectorAll('[data-testid="agent-response"] div.tabular-nums.select-none')) {
+      if (seenHosts.has(row) || row.getAttribute('data-testid') || row.querySelector('button')) continue;
+      if (!isActiveThinkingTriggerEl(row)) continue;
+      seenHosts.add(row);
+      hostSpecs.push({ el: row, kind: 'thinking' });
+    }
+
+    for (const [hostEl, entry] of thinkingOrbEntries) {
+      if (!seenHosts.has(hostEl) || !hostEl.isConnected) {
+        if (thinkingOrbIo) {
+          try {
+            thinkingOrbIo.unobserve(entry.canvas);
+          } catch {}
+        }
+        if (entry.slot && entry.slot.isConnected) entry.slot.remove();
+        thinkingOrbEntries.delete(hostEl);
+      }
+    }
+    if (!hostSpecs.length) {
+      stopThinkingOrbLoop();
+      unbindThinkingOrbGlobalListeners();
+      return;
+    }
+
+    if (!thinkingOrbIo && typeof IntersectionObserver === 'function') {
+      thinkingOrbIo = new IntersectionObserver((entries) => {
+        for (const ioEntry of entries) {
+          for (const entry of thinkingOrbEntries.values()) {
+            if (entry.canvas === ioEntry.target) {
+              entry.visible = Boolean(ioEntry.isIntersecting);
+              break;
+            }
+          }
+        }
+        updateThinkingOrbLoopState();
+      });
+    }
+
+    const dpr = Math.min(2, (typeof window !== 'undefined' && window.devicePixelRatio) || 1);
+    const dark = resolveThinkingOrbDark();
+    const tInit = isThinkingOrbReducedMotion()
+      ? 0.6
+      : ((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) / 1000) * ORB_SPEED;
+
+    for (const { el: hostEl, kind } of hostSpecs) {
+      const existing = thinkingOrbEntries.get(hostEl);
+      if (existing && existing.slot.parentElement === hostEl && existing.canvas.isConnected) {
+        existing.kind = kind;
+        continue;
+      }
+      const staleSlot = hostEl.querySelector(':scope > .ag-thinking-orb-slot');
+      if (staleSlot) staleSlot.remove();
+
+      const slot = document.createElement('span');
+      slot.className = 'ag-thinking-orb-slot';
+      slot.setAttribute('data-ag-thinking-orb', '1');
+      slot.setAttribute('aria-hidden', 'true');
+
+      const canvas = document.createElement('canvas');
+      canvas.className = 'ag-thinking-orb-canvas';
+      canvas.setAttribute('data-ui-canvas', 'decoration');
+      canvas.setAttribute('aria-hidden', 'true');
+      canvas.setAttribute('aria-label', '');
+      canvas.width = Math.round(ORB_CSS_SIZE * dpr);
+      canvas.height = Math.round(ORB_CSS_SIZE * dpr);
+
+      const ctx = typeof canvas.getContext === 'function' ? canvas.getContext('2d') : null;
+      if (!ctx) continue;
+
+      slot.appendChild(canvas);
+      hostEl.insertBefore(slot, hostEl.firstChild);
+      paintThinkingOrbFrame(ctx, dpr, tInit, dark);
+
+      const entry = {
+        kind,
+        slot,
+        canvas,
+        ctx,
+        dpr,
+        visible: true,
+        lastDark: dark,
+        staticPainted: isThinkingOrbReducedMotion()
+      };
+      thinkingOrbEntries.set(hostEl, entry);
+      if (thinkingOrbIo) {
+        try {
+          thinkingOrbIo.observe(canvas);
+        } catch {}
+      }
+    }
+
+    bindThinkingOrbGlobalListeners();
+    updateThinkingOrbLoopState();
+  }
+
+  function teardownThinkingOrbs() {
+    stopThinkingOrbLoop();
+    unbindThinkingOrbGlobalListeners();
+    if (thinkingOrbIo) {
+      try {
+        thinkingOrbIo.disconnect();
+      } catch {}
+      thinkingOrbIo = null;
+    }
+    for (const entry of thinkingOrbEntries.values()) {
+      if (entry.slot && entry.slot.isConnected) entry.slot.remove();
+    }
+    thinkingOrbEntries.clear();
+    document.querySelectorAll('.ag-thinking-orb-slot').forEach((el) => el.remove());
+  }
+
+  /* ---- Conversation `[data-testid="idle-status-text"]` (`1 task running` / `1 个任务运行中`) orange running -> stop-square toggle ---- */
+  const IDLE_STOPPABLE_RAW_RE =
+    /\b(?:\d+\s+(?:tasks?|subagents?|subagents\/tasks)\s+running|Waiting\s+for\s+(?:subagent|\d+\s+timers|.+?\btimer))\b|(?:\d+\s*个(?:任务|子\s*Agent(?:\/任务)?)运行中|正在等待(?:子\s*Agent|\d+\s*个定时器|.*定时器))/i;
+  const IDLE_TASK_TOGGLE_SVG =
+    '<svg class="ag-idle-task-svg" viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">' +
+    '<g class="ag-idle-task-ico-run">' +
+    '<circle cx="8" cy="8" r="6.2" stroke="currentColor" stroke-opacity="0.24" stroke-width="1.35"></circle>' +
+    '<circle class="ag-idle-task-arc" cx="8" cy="8" r="6.2" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-dasharray="11.5 28"></circle>' +
+    '<path class="ag-idle-task-play" d="M6.65 5.45L10.65 8L6.65 10.55Z" fill="currentColor"></path>' +
+    '</g>' +
+    '<g class="ag-idle-task-ico-stop">' +
+    '<circle cx="8" cy="8" r="6.2" stroke="currentColor" stroke-opacity="0.38" stroke-width="1.35"></circle>' +
+    '<rect x="5.35" y="5.35" width="5.3" height="5.3" rx="1.15" fill="currentColor"></rect>' +
+    '</g>' +
+    '</svg>';
+
+  function readIdleStatusHostRawText(hostEl) {
+    if (!hostEl) return '';
+    const origMap = window.__ag_orig_text_map;
+    let out = '';
+    try {
+      const walker = document.createTreeWalker(hostEl, NodeFilter.SHOW_TEXT);
+      let tn;
+      while ((tn = walker.nextNode())) {
+        const p = tn.parentElement;
+        if (p && p.closest && p.closest('.ag-idle-task-toggle')) continue;
+        const rec = origMap && origMap.get ? origMap.get(tn) : null;
+        const val = rec && rec.lastVal === tn.nodeValue ? rec.origRaw : tn.nodeValue;
+        if (val) out += val;
+      }
+    } catch {
+      out = hostEl.textContent || '';
+    }
+    return out.trim();
+  }
+
+  let cachedAgentServiceCtx = null;
+  function isAgentServiceCandidate(val) {
+    return Boolean(
+      val &&
+      typeof val === 'object' &&
+      (typeof val.cancelCascadeSteps === 'function' ||
+        typeof val.cancelCascadeInvocation === 'function' ||
+        typeof val.getUserStatus === 'function')
+    );
+  }
+
+  function findAgentServiceCtxFallback() {
+    if (isAgentServiceCandidate(cachedAgentServiceCtx)) return cachedAgentServiceCtx;
+    if (isAgentServiceCandidate(cachedSidebarActionsCtx)) {
+      cachedAgentServiceCtx = cachedSidebarActionsCtx;
+      return cachedAgentServiceCtx;
+    }
+    const inputBox = typeof getActiveInputBox === 'function' ? getActiveInputBox() : null;
+    for (let f = activeReactFiber(inputBox), hops = 0; f && hops < 45; f = f.return, hops++) {
+      const mp = f.memoizedProps;
+      if (mp && isAgentServiceCandidate(mp.value)) {
+        cachedAgentServiceCtx = mp.value;
+        return cachedAgentServiceCtx;
+      }
+      for (let dep = f.dependencies && f.dependencies.firstContext; dep; dep = dep.next) {
+        if (isAgentServiceCandidate(dep.memoizedValue)) {
+          cachedAgentServiceCtx = dep.memoizedValue;
+          return cachedAgentServiceCtx;
+        }
+      }
+    }
+    const root =
+      (typeof document.getElementById === 'function' && document.getElementById('root')) ||
+      (document.body && document.body.firstElementChild);
+    const fk = root && Object.keys(root).find((k) => k.startsWith('__reactContainer') || k.startsWith('__reactFiber'));
+    if (!fk || !root[fk]) return null;
+    const queue = [root[fk]];
+    const seen = new Set();
+    while (queue.length && seen.size < 420) {
+      const f = queue.shift();
+      if (!f || seen.has(f)) continue;
+      seen.add(f);
+      const val = f.memoizedProps && f.memoizedProps.value;
+      if (isAgentServiceCandidate(val)) {
+        cachedAgentServiceCtx = val;
+        return val;
+      }
+      if (f.child) queue.push(f.child);
+      if (f.sibling) queue.push(f.sibling);
+    }
+    return null;
+  }
+
+  function inspectIdleStatusTaskTargets(hostEl) {
+    let agentStateProvider = null;
+    let parentCascadeId = '';
+    let serviceCtx = null;
+    let reduxStore = null;
+    const soleSubId =
+      (hostEl && hostEl.getAttribute && String(hostEl.getAttribute('data-cascade-id') || '').trim()) || '';
+    const subagentIdSet = new Set();
+    if (soleSubId) subagentIdSet.add(soleSubId);
+
+    const inspectVal = (val) => {
+      if (!val || typeof val !== 'object') return;
+      if (
+        !serviceCtx &&
+        (typeof val.cancelCascadeSteps === 'function' || typeof val.cancelCascadeInvocation === 'function')
+      ) {
+        serviceCtx = val;
+      }
+      if (!reduxStore && typeof val.getState === 'function' && typeof val.dispatch === 'function') {
+        reduxStore = val;
+      }
+      const cc = val.cascadeContext || (val.state && val.state.agentStateProvider ? val : null);
+      if (cc && typeof cc === 'object') {
+        const prov = (cc.state && cc.state.agentStateProvider) || cc.agentStateProvider;
+        if (!agentStateProvider && prov && typeof prov.getState === 'function') {
+          agentStateProvider = prov;
+        }
+        const cid =
+          (typeof cc.cascadeId === 'string' && cc.cascadeId) ||
+          (cc.state && typeof cc.state.cascadeId === 'string' && cc.state.cascadeId) ||
+          '';
+        if (!parentCascadeId && cid && cid !== soleSubId) parentCascadeId = cid;
+      }
+      if (!agentStateProvider && val.agentStateProvider && typeof val.agentStateProvider.getState === 'function') {
+        agentStateProvider = val.agentStateProvider;
+      }
+    };
+
+    for (let f = activeReactFiber(hostEl), hops = 0; f && hops < 65; f = f.return, hops++) {
+      const mp = f.memoizedProps;
+      if (mp && typeof mp === 'object') {
+        inspectVal(mp);
+        inspectVal(mp.value);
+        if (mp.subagent && typeof mp.subagent.conversationId === 'string' && mp.subagent.conversationId) {
+          subagentIdSet.add(mp.subagent.conversationId);
+        }
+        if (
+          !parentCascadeId &&
+          mp.host &&
+          mp.host.panelScope &&
+          typeof mp.host.panelScope.cascadeId === 'string' &&
+          mp.host.panelScope.cascadeId
+        ) {
+          parentCascadeId = mp.host.panelScope.cascadeId;
+        }
+        if (!parentCascadeId && typeof mp.cascadeId === 'string' && mp.cascadeId && mp.cascadeId !== soleSubId) {
+          parentCascadeId = mp.cascadeId;
+        }
+      }
+      for (let dep = f.dependencies && f.dependencies.firstContext; dep; dep = dep.next) {
+        inspectVal(dep.memoizedValue);
+      }
+    }
+
+    const agState = agentStateProvider && typeof agentStateProvider.getState === 'function' ? agentStateProvider.getState() : null;
+    if (agState && typeof agState.conversationId === 'string' && agState.conversationId) {
+      parentCascadeId = agState.conversationId;
+    }
+    if (!parentCascadeId) {
+      const mUrl = String((window.location && window.location.pathname) || '').match(/\/c\/([^/?#]+)/);
+      if (mUrl && mUrl[1]) parentCascadeId = decodeURIComponent(mUrl[1]);
+      else if (typeof window.__ag_watched_cascade_id === 'string' && window.__ag_watched_cascade_id) {
+        parentCascadeId = window.__ag_watched_cascade_id;
+      }
+    }
+
+    const stepIndices = [];
+    const bgTasks = Array.isArray(agState && agState.backgroundTasks) ? agState.backgroundTasks : [];
+    for (const item of bgTasks) {
+      const rawIdx =
+        item && item.taskSnapshot && item.taskSnapshot.stepIndex !== undefined
+          ? item.taskSnapshot.stepIndex
+          : item && item.stepIndex;
+      const idx = typeof rawIdx === 'number' ? rawIdx : Number.NaN;
+      if (Number.isFinite(idx) && !stepIndices.includes(idx)) {
+        stepIndices.push(idx);
+      }
+    }
+
+    if (!reduxStore) reduxStore = getLayoutReduxStore();
+    if (reduxStore && parentCascadeId) {
+      try {
+        const st = reduxStore.getState();
+        const ts = st && st.trajectorySummaries;
+        const byParent = ts && ts.indexes && ts.indexes.byParent && ts.indexes.byParent[parentCascadeId];
+        const summaries = (ts && ts.summaries) || {};
+        if (byParent && typeof byParent === 'object') {
+          for (const subId of Object.keys(byParent)) {
+            const sum = summaries[subId];
+            if (!sum || sum.killed) continue;
+            const status = sum.status;
+            if (
+              status === 2 ||
+              status === 4 ||
+              status === 'RUNNING' ||
+              status === 'CASCADE_RUN_STATUS_RUNNING' ||
+              Boolean(sum.notFullyIdle)
+            ) {
+              subagentIdSet.add(subId);
+            }
+          }
+        }
+      } catch {}
+    }
+
+    if (!serviceCtx) serviceCtx = findAgentServiceCtxFallback();
+    return {
+      cascadeId: parentCascadeId,
+      stepIndices,
+      subagentIds: Array.from(subagentIdSet),
+      serviceCtx
+    };
+  }
+
+  function stopIdleStatusTasksNow(hostEl) {
+    if (typeof window.__ag_test_idle_task_stop === 'function') {
+      const r = window.__ag_test_idle_task_stop(hostEl);
+      return { dispatched: true, promises: [Promise.resolve(r)] };
+    }
+    const { cascadeId, stepIndices, subagentIds, serviceCtx } = inspectIdleStatusTaskTargets(hostEl);
+    const promises = [];
+    if (serviceCtx) {
+      if (cascadeId && stepIndices.length > 0 && typeof serviceCtx.cancelCascadeSteps === 'function') {
+        try {
+          promises.push(Promise.resolve(serviceCtx.cancelCascadeSteps(cascadeId, stepIndices)));
+        } catch {}
+      }
+      if (subagentIds.length > 0 && typeof serviceCtx.cancelCascadeInvocation === 'function') {
+        for (const subId of subagentIds) {
+          try {
+            promises.push(
+              Promise.resolve(serviceCtx.cancelCascadeInvocation({ cascadeId: subId, killBackgroundTasks: true }))
+            );
+          } catch {}
+        }
+      }
+    }
+    if (promises.length > 0) {
+      return { dispatched: true, promises };
+    }
+    /* Fallback: click visible native stop buttons inside open running-items card/panel */
+    const stopBtns = document.querySelectorAll(
+      '[data-testid="running-items-card"] button[aria-label*="Cancel Task"], [data-testid="running-items-card"] button[aria-label*="Stop"], [data-testid="running-items-card"] button[aria-label*="取消任务"], [data-testid="running-items-card"] button[aria-label*="停止"], [data-testid="running-items-panel"] button[aria-label*="Stop"], [data-testid="running-items-panel"] button[aria-label*="停止"]'
+    );
+    if (stopBtns.length > 0) {
+      stopBtns.forEach((b) => b.click());
+      return { dispatched: true, promises: [] };
+    }
+    return { dispatched: false, promises: [] };
+  }
+
+  function formatIdleTaskToggleTooltip(rawText, targetCount) {
+    const mCnt = String(rawText || '').match(/(\d+)/);
+    const count = Math.max(targetCount || 0, mCnt ? Number(mCnt[1]) || 1 : 1);
+    return count > 1 ? L('点击停止全部运行中任务', 'Stop all running tasks') : L('点击停止任务', 'Stop task');
+  }
+
+  function triggerStopIdleStatusTasks(hostEl, toggleEl) {
+    if (!hostEl || !toggleEl || toggleEl.getAttribute('data-stopping') === 'true') return;
+    const res = stopIdleStatusTasksNow(hostEl);
+    if (!res.dispatched) {
+      if (typeof hostEl.click === 'function') hostEl.click();
+      return;
+    }
+    toggleEl.setAttribute('data-stopping', 'true');
+    const stoppingTip = L('正在停止任务…', 'Stopping task…');
+    toggleEl.setAttribute('title', stoppingTip);
+    if (toggleEl.tagName === 'BUTTON') toggleEl.setAttribute('aria-label', stoppingTip);
+    const resetIfMounted = () => {
+      if (!toggleEl.isConnected) return;
+      toggleEl.removeAttribute('data-stopping');
+      const tip = formatIdleTaskToggleTooltip(readIdleStatusHostRawText(hostEl), 1);
+      toggleEl.setAttribute('title', tip);
+      if (toggleEl.tagName === 'BUTTON') toggleEl.setAttribute('aria-label', tip);
+    };
+    const safetyTimer = later(resetIfMounted, 3500);
+    if (res.promises.length > 0) {
+      Promise.allSettled(res.promises).then(() => {
+        /* Keep stopping spinner briefly while language server pushes updated backgroundTasks */
+        later(() => {
+          cancelLater(safetyTimer);
+          resetIfMounted();
+        }, 600);
+      });
+    }
+  }
+
+  function syncIdleStatusTaskToggles() {
+    if (disposed || !FEAT.runningTimer) {
+      teardownIdleStatusTaskToggles();
+      return;
+    }
+    const hosts = document.querySelectorAll('[data-testid="idle-status-text"]');
+    for (const hostEl of hosts) {
+      const rawText = readIdleStatusHostRawText(hostEl);
+      const targets = inspectIdleStatusTaskTargets(hostEl);
+      const targetCount = targets.stepIndices.length + targets.subagentIds.length;
+      const stoppable = targetCount > 0 || IDLE_STOPPABLE_RAW_RE.test(rawText);
+      let toggleEl = hostEl.querySelector(':scope > .ag-idle-task-toggle');
+      if (!stoppable) {
+        if (toggleEl) toggleEl.remove();
+        continue;
+      }
+      const tip =
+        toggleEl && toggleEl.getAttribute('data-stopping') === 'true'
+          ? L('正在停止任务…', 'Stopping task…')
+          : formatIdleTaskToggleTooltip(rawText, targetCount);
+      if (!toggleEl) {
+        const hostIsBtn = hostEl.tagName === 'BUTTON';
+        toggleEl = document.createElement(hostIsBtn ? 'span' : 'button');
+        if (!hostIsBtn) toggleEl.type = 'button';
+        toggleEl.className = 'ag-idle-task-toggle';
+        toggleEl.setAttribute('data-ag-idle-task-toggle', '1');
+        toggleEl.setAttribute('data-ag-i18n-ignore', '1');
+        if (hostIsBtn) toggleEl.setAttribute('aria-hidden', 'true');
+        toggleEl.innerHTML = IDLE_TASK_TOGGLE_SVG;
+        const swallowPress = (ev) => {
+          ev.stopPropagation();
+        };
+        toggleEl.addEventListener('pointerdown', swallowPress);
+        toggleEl.addEventListener('mousedown', swallowPress);
+        toggleEl.addEventListener('click', (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+          triggerStopIdleStatusTasks(hostEl, toggleEl);
+        });
+        hostEl.insertBefore(toggleEl, hostEl.firstChild);
+      }
+      if (toggleEl.getAttribute('title') !== tip) toggleEl.setAttribute('title', tip);
+      if (toggleEl.tagName === 'BUTTON' && toggleEl.getAttribute('aria-label') !== tip) {
+        toggleEl.setAttribute('aria-label', tip);
+      }
+    }
+  }
+
+  function teardownIdleStatusTaskToggles() {
+    document.querySelectorAll('.ag-idle-task-toggle').forEach((el) => el.remove());
+  }
+
   /* Inline code & file-mention pill CJK boundary hygiene:
    * 1. Strips redundant ASCII spaces (`" "`) between boxed pills (`:not(pre) > code`, `bdi.context-scope-mention`)
    *    and adjacent CJK characters / fullwidth punctuation so pills don't push `，。；：（）` away with double gaps.
@@ -1199,6 +1943,9 @@
     const panes = collectPanes();
     syncCodexTurnFolding(panes);
     syncRunningToolIndicators(panes);
+    syncAgentLoadingOrbs(panes);
+    syncIdleStatusTaskToggles();
+    syncQuotaRecoverySendUnlock(false);
     if (!fromObserver || lastSyncTs - lastPillSyncTs >= 240) {
       if (pillTrailingTimer) {
         cancelLater(pillTrailingTimer);
@@ -2368,6 +3115,7 @@
         if (popEl) popEl.removeAttribute('data-loading-hold');
         if (quotaPopoverOpen) renderQuotaPopoverBody();
         if (FEAT.overviewPanel) renderOverviewPanel(false);
+        syncQuotaRecoverySendUnlock(false);
         return cachedQuotaGroups;
       })
       .catch(() => {
@@ -7398,6 +8146,57 @@
     return s;
   }
 
+  const UX_IDLE_STATUS_STATIC_ZH = {
+    'background task': '后台任务',
+    'no background tasks': '暂无后台任务',
+    'stop task': '停止任务',
+    'waiting for subagent': '正在等待子 Agent',
+    'subagent needs approval': '子 Agent 等待批准',
+    'question waiting': '等待回答问题',
+    canceling: '正在取消',
+    unread: '未读',
+    'unread message': '未读消息',
+    'copy command': '复制命令',
+    'show full command': '展开完整命令',
+    'collapse command': '收起命令'
+  };
+
+  function translateUxIdleStatusClause(rawClause) {
+    const c = String(rawClause || '').trim();
+    if (!c) return null;
+    let m;
+    if ((m = c.match(/^(\d+)\s+(subagents\/tasks|subagents?|tasks?)\s+running$/i))) {
+      const kind = m[2].toLowerCase();
+      if (kind === 'subagents/tasks') return `${m[1]} 个子 Agent/任务运行中`;
+      if (kind.startsWith('subagent')) return `${m[1]} 个子 Agent 运行中`;
+      return `${m[1]} 个任务运行中`;
+    }
+    if ((m = c.match(/^Waiting\s+for\s+(\d+)\s+timers$/i))) {
+      return `正在等待 ${m[1]} 个定时器`;
+    }
+    if (/^Waiting\s+for\s+timer$/i.test(c)) {
+      return '正在等待定时器';
+    }
+    if ((m = c.match(/^Waiting\s+for\s+(.+?\btimer)$/i))) {
+      const base = m[1].replace(/\s*\btimer$/i, '').trim();
+      if (!base || base.toLowerCase() === 'a') return '正在等待定时器';
+      return `正在等待「${base}」定时器`;
+    }
+    if ((m = c.match(/^((?:\d+\s*[dhms]\s*)+)left$/i))) {
+      return `剩余 ${translateUxDurationPhrase(m[1])}`;
+    }
+    if ((m = c.match(/^(\d+)\s+subagents?\s+blocked$/i))) {
+      return `${m[1]} 个子 Agent 待处理`;
+    }
+    if ((m = c.match(/^(\d+)\s+blocked$/i))) {
+      return `${m[1]} 项待处理`;
+    }
+    if ((m = c.match(/^(\d+)\s+accumulated\s+items$/i))) {
+      return `${m[1]} 个累积项`;
+    }
+    return null;
+  }
+
   function uxI18nLookup(trimmed, contextEl) {
     const dict = getUxI18nDict();
     if (!dict || !trimmed) return null;
@@ -7405,16 +8204,33 @@
     if (uxI18nDictCi && typeof uxI18nDictCi[trimmed.toLowerCase()] === 'string') {
       return uxI18nDictCi[trimmed.toLowerCase()];
     }
+    const staticIdleHit = UX_IDLE_STATUS_STATIC_ZH[trimmed.toLowerCase()];
+    if (staticIdleHit) return staticIdleHit;
     if (trimmed.endsWith('.')) {
       const base = trimmed.slice(0, -1);
       const hit =
         (typeof dict[base] === 'string' && dict[base]) ||
-        (uxI18nDictCi && typeof uxI18nDictCi[base.toLowerCase()] === 'string' && uxI18nDictCi[base.toLowerCase()]);
+        (uxI18nDictCi && typeof uxI18nDictCi[base.toLowerCase()] === 'string' && uxI18nDictCi[base.toLowerCase()]) ||
+        UX_IDLE_STATUS_STATIC_ZH[base.toLowerCase()];
       if (hit) return hit.endsWith('。') ? hit : `${hit}。`;
     }
     /* High-frequency dynamic Antigravity UI strings when runtime.js i18n is disabled */
     if (!/[A-Za-z]/.test(trimmed) || trimmed.length > 340) return null;
     let m;
+    const singleIdleClause = translateUxIdleStatusClause(trimmed);
+    if (singleIdleClause) return singleIdleClause;
+    if (trimmed.includes(',') && /\b(?:running|timers?|blocked|left|accumulated\s+items)\b/i.test(trimmed)) {
+      const parts = trimmed.split(/,\s*/);
+      if (parts.length > 1) {
+        const translatedParts = parts.map((p) => translateUxIdleStatusClause(p));
+        if (translatedParts.every(Boolean)) return translatedParts.join('，');
+      }
+    }
+    if ((m = trimmed.match(/^(.+?)\s+—\s+restore\s+split\s+view$/i))) {
+      const headRaw = m[1].trim();
+      const headZh = uxI18nLookup(headRaw, contextEl) || headRaw;
+      return `${headZh} — 恢复分栏视图`;
+    }
     if (UX_RE_EPHEMERAL_SUMMARY.test(trimmed)) {
       return trimmed.split(/,\s*/).map((part) => translateUxEphemeralClause(part)).join('、');
     }
@@ -7649,10 +8465,12 @@
         window.__ag_i18n_observer = null;
       }
       if (document.body) uxRestoreAllTranslations(document.body);
+      syncIdleStatusTaskToggles();
       return;
     }
     if (document.body) {
       uxTranslateSubtree(document.body);
+      syncIdleStatusTaskToggles();
       if (!uxI18nObserver && typeof MutationObserver !== 'undefined') {
         uxI18nObserver = new MutationObserver((mutations) => {
           if (disposed || !FEAT.i18n) return;
@@ -7684,6 +8502,7 @@
             }
             if (!covered) uxTranslateSubtree(r);
           }
+          if (document.querySelector('[data-testid="idle-status-text"]')) syncIdleStatusTaskToggles();
           if (uxI18nObserver) uxI18nObserver.takeRecords();
         });
         uxI18nObserver.observe(document.body, {
@@ -8139,6 +8958,8 @@
       else syncCodexTurnFolding(collectPanes());
     } else if (featKey === 'runningTimer' && !on) {
       document.querySelectorAll('.ag-orbit-dots, .ag-elapsed-timer').forEach((n) => n.remove());
+      teardownThinkingOrbs();
+      teardownIdleStatusTaskToggles();
     } else if (featKey === 'inlineUndo' && !on) {
       closeInlineEdit(false);
     } else if (featKey === 'codeFold' && !on) {
@@ -15490,9 +16311,266 @@
 
   const OV_LIVE_POLL_MS = 12000;
 
+  /* ---- In-place Send-button auto-unlock when exhausted model quota recovers (`zpd` stale `useMemo` fix) ----
+   * Antigravity's `zpd` (`AgentManagerInputBox`) wraps `oJb(selectedModel, ...)` (which compares
+   * `new Date(quotaInfo.resetTime) < new Date()`) inside `React.useMemo(..., [..., selectedModel, ...])`,
+   * while `cjc()` only polls `getUserStatus()` every 10 minutes (`6E5` ms). Staying in the same conversation
+   * keeps the Reselect-cached `selectedModel` reference unchanged even after `resetTime` passes, leaving
+   * `send-button` disabled until the user switches conversations. Watching `resetTime` + refreshing
+   * `userStatus/setUserStatus` in-place invalidates Reselect & `useMemo` immediately with zero route switch. */
+  let quotaRecoveryTimer = 0;
+  let quotaRecoveryStoreRef = null;
+  let quotaRecoveryStoreUnsub = null;
+  let quotaRecoveryFetchInFlight = null;
+  let lastQuotaRecoveryServerPollTs = 0;
+  let inQuotaRecoveryDispatch = false;
+
+  function parseQuotaResetTimeMs(rt) {
+    if (!rt) return 0;
+    if (typeof rt === 'number') return Number.isFinite(rt) ? rt : 0;
+    if (typeof rt === 'object' && typeof rt.getTime === 'function') {
+      const ms = rt.getTime();
+      return Number.isFinite(ms) ? ms : 0;
+    }
+    if (typeof rt === 'string') {
+      const ms = Date.parse(rt);
+      return Number.isFinite(ms) ? ms : 0;
+    }
+    if (typeof rt === 'object' && rt.seconds !== undefined) {
+      const sec = Number(rt.seconds);
+      const nanos = Number(rt.nanos || 0);
+      if (Number.isFinite(sec) && sec > 0) {
+        return sec * 1000 + Math.round((Number.isFinite(nanos) ? nanos : 0) / 1e6);
+      }
+    }
+    return 0;
+  }
+
+  function cloneProtoShallow(obj, patch) {
+    if (!obj || typeof obj !== 'object') return Object.assign({}, patch);
+    const proto = Object.getPrototypeOf(obj);
+    const clone = Object.create(proto || Object.prototype);
+    Object.defineProperties(clone, Object.getOwnPropertyDescriptors(obj));
+    if (patch && typeof patch === 'object') Object.assign(clone, patch);
+    return clone;
+  }
+
+  function inspectAndNormalizeUserStatusQuota(userStatus, nowMs) {
+    const cmd = userStatus && userStatus.cascadeModelConfigData;
+    const configs = cmd && Array.isArray(cmd.clientModelConfigs) ? cmd.clientModelConfigs : null;
+    if (!configs || !configs.length) {
+      return { changed: false, userStatus, hasExhausted: false, earliestFutureResetMs: 0 };
+    }
+    let changed = false;
+    let hasExhausted = false;
+    let earliestFutureResetMs = 0;
+    const nextConfigs = new Array(configs.length);
+
+    for (let i = 0; i < configs.length; i++) {
+      const cfg = configs[i];
+      const qi = cfg && cfg.quotaInfo;
+      if (!qi || qi.remainingFraction > 0) {
+        nextConfigs[i] = cfg;
+        continue;
+      }
+      const resetMs = parseQuotaResetTimeMs(qi.resetTime);
+      if (resetMs > 0 && resetMs <= nowMs) {
+        changed = true;
+        nextConfigs[i] = cloneProtoShallow(cfg, {
+          quotaInfo: cloneProtoShallow(qi, { remainingFraction: 1 })
+        });
+      } else {
+        hasExhausted = true;
+        if (resetMs > nowMs && (!earliestFutureResetMs || resetMs < earliestFutureResetMs)) {
+          earliestFutureResetMs = resetMs;
+        }
+        nextConfigs[i] = cfg;
+      }
+    }
+
+    if (!changed) {
+      return { changed: false, userStatus, hasExhausted, earliestFutureResetMs };
+    }
+    const nextCmd = cloneProtoShallow(cmd, { clientModelConfigs: nextConfigs });
+    const nextUserStatus = cloneProtoShallow(userStatus, { cascadeModelConfigData: nextCmd });
+    return { changed: true, userStatus: nextUserStatus, hasExhausted, earliestFutureResetMs };
+  }
+
+  function isComposerSendBlockedWhileNonEmpty() {
+    const inputBox = typeof getActiveInputBox === 'function' ? getActiveInputBox() : null;
+    if (!inputBox || !inputBox.querySelector) return false;
+    if (
+      inputBox.querySelector(
+        'button[data-testid="input-cancel-button"], [data-testid="send-button-loading"], [data-testid="send-button-pending"]'
+      )
+    ) {
+      return false;
+    }
+    const sendBtn = inputBox.querySelector('button[data-testid="send-button"], button.agy-send-button');
+    if (!sendBtn || !sendBtn.disabled) return false;
+    const ed = inputBox.querySelector('[contenteditable="true"]');
+    return Boolean(ed && String(ed.textContent || '').trim().length > 0);
+  }
+
+  function dispatchNormalizedUserStatus(store, nextUserStatus) {
+    if (!store || typeof store.dispatch !== 'function' || !nextUserStatus || inQuotaRecoveryDispatch) return false;
+    inQuotaRecoveryDispatch = true;
+    try {
+      store.dispatch({ type: 'userStatus/setUserStatus', payload: nextUserStatus });
+      return true;
+    } catch {
+      return false;
+    } finally {
+      inQuotaRecoveryDispatch = false;
+    }
+  }
+
+  function refreshNativeUserStatusForQuotaRecovery(storeArg, force = false) {
+    if (disposed) return Promise.resolve(false);
+    const store = storeArg || getLayoutReduxStore();
+    if (!store) return Promise.resolve(false);
+    const now = Date.now();
+    const minGapMs = force ? 3500 : 25000;
+    if (quotaRecoveryFetchInFlight) return quotaRecoveryFetchInFlight;
+    if (lastQuotaRecoveryServerPollTs && now - lastQuotaRecoveryServerPollTs < minGapMs) {
+      return Promise.resolve(false);
+    }
+    const svc = findAgentServiceCtxFallback();
+    if (!svc || typeof svc.getUserStatus !== 'function') {
+      return Promise.resolve(false);
+    }
+    lastQuotaRecoveryServerPollTs = now;
+    quotaRecoveryFetchInFlight = Promise.resolve()
+      .then(() => svc.getUserStatus())
+      .then((resp) => {
+        if (disposed || !resp || !resp.userStatus) return false;
+        let incoming = resp.userStatus;
+        /* Preserve geminiModelsOnly cohort filtering if active on current store state */
+        try {
+          const prevConfigs =
+            store.getState()?.userStatus?.cascadeModelConfigData?.clientModelConfigs || [];
+          const nextConfigs = incoming?.cascadeModelConfigData?.clientModelConfigs || [];
+          if (
+            prevConfigs.length > 0 &&
+            prevConfigs.every((c) => c && /gemini/i.test(String(c.label || ''))) &&
+            nextConfigs.some((c) => c && !/gemini/i.test(String(c.label || '')))
+          ) {
+            incoming = cloneProtoShallow(incoming, {
+              cascadeModelConfigData: cloneProtoShallow(incoming.cascadeModelConfigData, {
+                clientModelConfigs: nextConfigs.filter((c) => c && /gemini/i.test(String(c.label || '')))
+              })
+            });
+          }
+        } catch {}
+        const norm = inspectAndNormalizeUserStatusQuota(incoming, Date.now());
+        dispatchNormalizedUserStatus(store, norm.userStatus);
+        if (discoverQuotaService(false)) fetchQuotaSummary(true);
+        return true;
+      })
+      .catch(() => {
+        cachedAgentServiceCtx = null;
+        return false;
+      })
+      .finally(() => {
+        quotaRecoveryFetchInFlight = null;
+      });
+    return quotaRecoveryFetchInFlight;
+  }
+
+  function syncQuotaRecoverySendUnlock(fromWakeOrFocus = false) {
+    if (disposed || inQuotaRecoveryDispatch) return;
+    const store = getLayoutReduxStore();
+    if (!store || typeof store.getState !== 'function') return;
+
+    if (quotaRecoveryStoreRef !== store) {
+      if (quotaRecoveryStoreUnsub) {
+        try {
+          quotaRecoveryStoreUnsub();
+        } catch {}
+      }
+      quotaRecoveryStoreRef = store;
+      quotaRecoveryStoreUnsub =
+        typeof store.subscribe === 'function'
+          ? store.subscribe(() => {
+              if (!disposed && !inQuotaRecoveryDispatch) syncQuotaRecoverySendUnlock(false);
+            })
+          : null;
+    }
+
+    const now = Date.now();
+    const st = store.getState();
+    const res = inspectAndNormalizeUserStatusQuota(st && st.userStatus, now);
+
+    if (res.changed) {
+      dispatchNormalizedUserStatus(store, res.userStatus);
+      refreshNativeUserStatusForQuotaRecovery(store, true);
+    }
+
+    let earliestFutureResetMs = res.earliestFutureResetMs;
+    if (Array.isArray(cachedQuotaGroups)) {
+      for (const grp of cachedQuotaGroups) {
+        for (const b of (grp && grp.buckets) || []) {
+          const rem =
+            b && b.remaining && b.remaining.case === 'remainingFraction' && typeof b.remaining.value === 'number'
+              ? b.remaining.value
+              : typeof (b && b.remainingFraction) === 'number'
+                ? b.remainingFraction
+                : 1;
+          if (rem > 0) continue;
+          const bResetMs = parseQuotaResetTimeMs(b && b.resetTime);
+          if (bResetMs > now && (!earliestFutureResetMs || bResetMs < earliestFutureResetMs)) {
+            earliestFutureResetMs = bResetMs;
+          }
+        }
+      }
+    }
+
+    if (quotaRecoveryTimer) {
+      cancelLater(quotaRecoveryTimer);
+      quotaRecoveryTimer = 0;
+    }
+
+    const visible = !(typeof document.visibilityState === 'string' && document.visibilityState === 'hidden');
+    const needPoll = res.hasExhausted || isComposerSendBlockedWhileNonEmpty();
+
+    if (fromWakeOrFocus && visible && needPoll) {
+      refreshNativeUserStatusForQuotaRecovery(store, false);
+    }
+
+    if (earliestFutureResetMs > now) {
+      const waitMs = Math.max(120, Math.min(earliestFutureResetMs - now + 200, 25000));
+      quotaRecoveryTimer = later(() => {
+        quotaRecoveryTimer = 0;
+        syncQuotaRecoverySendUnlock(true);
+      }, waitMs);
+    } else if (needPoll && visible) {
+      quotaRecoveryTimer = later(() => {
+        quotaRecoveryTimer = 0;
+        syncQuotaRecoverySendUnlock(true);
+      }, 25000);
+    }
+  }
+
+  function teardownQuotaRecoverySendUnlock() {
+    if (quotaRecoveryTimer) {
+      cancelLater(quotaRecoveryTimer);
+      quotaRecoveryTimer = 0;
+    }
+    if (quotaRecoveryStoreUnsub) {
+      try {
+        quotaRecoveryStoreUnsub();
+      } catch {}
+      quotaRecoveryStoreUnsub = null;
+    }
+    quotaRecoveryStoreRef = null;
+    quotaRecoveryFetchInFlight = null;
+    cachedAgentServiceCtx = null;
+  }
+
   function onQuotaVisibilityOrFocus() {
     if (disposed) return;
     if (typeof document.visibilityState === 'string' && document.visibilityState === 'hidden') return;
+    syncQuotaRecoverySendUnlock(true);
     if ((isOverviewPanelVisible() || quotaPopoverOpen) && Date.now() - lastForceQuotaFetchTs >= 5000) {
       scheduleAutoQuotaRefresh(150, 4000);
     }
@@ -15660,9 +16738,9 @@
   }
 
   const OWN_SEL =
-    '.ag-collapse-ghost, .ag-orbit-dots, .ag-elapsed-timer, .ag-turn-proc-bar, #ag-claude-ctx-ring, #ag-claude-quota-popover, #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop, .ag-claude-inline-editor, .ag-claude-folder-badges, #ag-claude-recent-section, #ag-recent-row-menu, #ag-project-action-menu, #ag-claude-ux-settings-nav, #ag-claude-ux-settings-panel, #ag-settings-stats-wrap, .ag-settings-subhdr-chev, #ag-claude-projects-nav-btn, #ag-claude-projects-drawer, #ag-claude-projects-view, #ag-claude-project-modal, .ag-code-fold-toggle, .ag-code-fold-bar, #ag-claude-ov-sections';
+    '.ag-collapse-ghost, .ag-orbit-dots, .ag-thinking-orb-slot, .ag-idle-task-toggle, .ag-elapsed-timer, .ag-turn-proc-bar, #ag-claude-ctx-ring, #ag-claude-quota-popover, #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop, .ag-claude-inline-editor, .ag-claude-folder-badges, #ag-claude-recent-section, #ag-recent-row-menu, #ag-project-action-menu, #ag-claude-ux-settings-nav, #ag-claude-ux-settings-panel, #ag-settings-stats-wrap, .ag-settings-subhdr-chev, #ag-claude-projects-nav-btn, #ag-claude-projects-drawer, #ag-claude-projects-view, #ag-claude-project-modal, .ag-code-fold-toggle, .ag-code-fold-bar, #ag-claude-ov-sections';
   const CLASS_WATCH_SEL =
-    '[id="antigravity.agentSidePanelInputBox"], [data-testid="tool-group-collapsible"], [data-testid="worked-for-collapsible"], [data-testid="progress-updates-collapsible"], [data-testid="ephemeral-tool-status"]';
+    '[id="antigravity.agentSidePanelInputBox"], [data-testid="tool-group-collapsible"], [data-testid="thinking-collapsible-trigger"], [data-testid="idle-status-text"], [data-testid="worked-for-collapsible"], [data-testid="progress-updates-collapsible"], [data-testid="ephemeral-tool-status"]';
 
   function isOwnNode(n) {
     const el = n && (n.nodeType === 1 ? n : n.parentElement);
@@ -15805,6 +16883,9 @@
       teardownCodeBlocks();
     } catch {}
     clearAllTurnProcFolds();
+    teardownThinkingOrbs();
+    teardownIdleStatusTaskToggles();
+    teardownQuotaRecoverySendUnlock();
     pendingTurnCopyOverride = null;
     if (restoreTurnCopyClipboardHook) {
       restoreTurnCopyClipboardHook();

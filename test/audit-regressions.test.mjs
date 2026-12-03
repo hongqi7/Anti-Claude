@@ -5724,3 +5724,687 @@ test('[HiDPI Sidebar & TurnEndFold Polish] fractional translateY ceils without c
     window.close();
   }
 });
+
+test('[Agent Loading Thinking Orb] mounts 20px composing 3D ribbon orb before [data-testid="agent-loading"], animates across frames, adapts light/dark ink, freezes under reduced motion, and cancels rAF on unmount', async () => {
+  const vm = await import('node:vm');
+  const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
+  const customCssSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.css'), 'utf8');
+
+  assert.match(customCssSrc, /\[data-testid="agent-loading"\]/, 'styles agent-loading flex gap');
+  assert.match(customCssSrc, /\.ag-thinking-orb-slot/, 'styles 20px thinking orb slot');
+  assert.match(customCssSrc, /@media print[\s\S]*?\.ag-thinking-orb-slot/, 'hides canvas in print media');
+
+  const startIdx = customJsSrc.indexOf('const ORB_CSS_SIZE = 20;');
+  const endIdx = customJsSrc.indexOf('/* Inline code & file-mention pill CJK boundary hygiene:');
+  assert.ok(startIdx > 0 && endIdx > startIdx, 'locates Thinking Orb block in custom.js');
+  const orbSlice = customJsSrc.slice(startIdx, endIdx);
+
+  let nowMs = 1000;
+  let reducedMotion = false;
+  let themeMode = 'light';
+  let rafSeq = 0;
+  const activeRafs = new Map();
+  let hosts = [];
+  let thinkingBtns = [];
+
+  function makeCanvasCtx() {
+    const ops = [];
+    return {
+      ops,
+      fillStyle: '',
+      setTransform() {},
+      clearRect() {
+        ops.length = 0;
+      },
+      beginPath() {},
+      arc(x, y, r) {
+        ops.push({ x: Number(x.toFixed(4)), y: Number(y.toFixed(4)), r: Number(r.toFixed(4)), fill: this.fillStyle });
+      },
+      fill() {}
+    };
+  }
+
+  function makeEl(tag) {
+    const attrs = new Map();
+    const el = {
+      tagName: tag.toUpperCase(),
+      className: '',
+      width: 0,
+      height: 0,
+      _text: '',
+      isConnected: true,
+      parentElement: null,
+      children: [],
+      _ctx: tag === 'canvas' ? makeCanvasCtx() : null,
+      get textContent() {
+        return this._text + this.children.map((c) => c.textContent || '').join('');
+      },
+      set textContent(v) {
+        this._text = String(v);
+      },
+      get firstChild() {
+        return this.children[0] || null;
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      appendChild(c) {
+        c.parentElement = this;
+        c.isConnected = this.isConnected;
+        this.children.push(c);
+        return c;
+      },
+      insertBefore(c, ref) {
+        c.parentElement = this;
+        c.isConnected = this.isConnected;
+        const i = ref ? this.children.indexOf(ref) : -1;
+        if (i >= 0) this.children.splice(i, 0, c);
+        else this.children.push(c);
+        return c;
+      },
+      remove() {
+        if (this.parentElement) {
+          this.parentElement.children = this.parentElement.children.filter((x) => x !== this);
+          this.parentElement = null;
+        }
+        this.isConnected = false;
+        for (const ch of this.children) ch.isConnected = false;
+      },
+      querySelector(sel) {
+        if (sel === ':scope > .ag-thinking-orb-slot') {
+          return this.children.find((c) => c.className === 'ag-thinking-orb-slot') || null;
+        }
+        return null;
+      },
+      getContext(kind) {
+        return kind === '2d' ? this._ctx : null;
+      }
+    };
+    return el;
+  }
+
+  const sandbox = {
+    Math,
+    Map,
+    Set,
+    Array,
+    Boolean,
+    Date: { now: () => nowMs },
+    performance: { now: () => nowMs },
+    disposed: false,
+    FEAT: { runningTimer: true },
+    requestAnimationFrame(fn) {
+      const id = ++rafSeq;
+      activeRafs.set(id, fn);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      activeRafs.delete(id);
+    },
+    window: {
+      devicePixelRatio: 2,
+      matchMedia(q) {
+        if (q.includes('prefers-reduced-motion')) {
+          return {
+            get matches() {
+              return reducedMotion;
+            },
+            addEventListener() {},
+            removeEventListener() {}
+          };
+        }
+        return {
+          get matches() {
+            return themeMode === 'dark';
+          },
+          addEventListener() {},
+          removeEventListener() {}
+        };
+      }
+    },
+    document: {
+      visibilityState: 'visible',
+      documentElement: {
+        getAttribute: (k) => (k === 'data-ag-theme-mode' ? themeMode : null),
+        classList: { contains: () => false }
+      },
+      body: { classList: { contains: (c) => c === 'dark' && themeMode === 'dark' } },
+      createElement: makeEl,
+      addEventListener() {},
+      removeEventListener() {},
+      querySelectorAll(sel) {
+        if (sel === '[data-testid="agent-loading"]') return hosts;
+        if (sel === 'button[data-testid="thinking-collapsible-trigger"]') return thinkingBtns;
+        return [];
+      }
+    }
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(
+    `${orbSlice}\nthis.syncAgentLoadingOrbs = syncAgentLoadingOrbs; this.teardownThinkingOrbs = teardownThinkingOrbs;`,
+    sandbox
+  );
+
+  /* 1. Mount [data-testid="agent-loading"] in Light mode -> verify 208 dots, Retina 40x40, dark ink */
+  const host = makeEl('div');
+  const labelSpan = makeEl('span');
+  host.appendChild(labelSpan);
+  hosts = [host];
+
+  sandbox.syncAgentLoadingOrbs();
+  assert.equal(host.firstChild.className, 'ag-thinking-orb-slot', 'prepends orb slot before Working text');
+  const canvas = host.firstChild.firstChild;
+  assert.equal(canvas.width, 40, '2x Retina backing store for 20px orb');
+  assert.equal(canvas.getAttribute('aria-hidden'), 'true', 'hides decorative canvas from AT');
+  assert.equal(canvas.getAttribute('aria-label'), '', 'clears canvas aria-label so adjacent text is sole announcement');
+  assert.equal(canvas._ctx.ops.length, 208, 'renders 200 ribbon dots + 8 Fibonacci sphere anchors');
+  const frame1Snapshot = JSON.stringify(canvas._ctx.ops.slice(0, 12));
+  const parseRgb = (rgba) => {
+    const m = String(rgba).match(/^rgba\((\d+),(\d+),(\d+),/);
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+  };
+  const lightFront = parseRgb(canvas._ctx.ops[canvas._ctx.ops.length - 1].fill);
+  assert.ok(
+    lightFront[2] > lightFront[1] && lightFront[1] > lightFront[0] && lightFront[0] >= 47 && lightFront[2] >= 195,
+    `uses official Light blue ramp (#2F75C3..#7BAEE6), got ${canvas._ctx.ops[canvas._ctx.ops.length - 1].fill}`
+  );
+  assert.equal(activeRafs.size, 1, 'schedules single shared rAF tick');
+
+  /* 2. Advance clock + switch to Dark mode -> verify coordinates animate AND ink flips to Dark blue ramp */
+  nowMs = 1450;
+  themeMode = 'dark';
+  const [, tickFn] = [...activeRafs.entries()][0];
+  activeRafs.clear();
+  tickFn();
+  const frame2Snapshot = JSON.stringify(canvas._ctx.ops.slice(0, 12));
+  assert.notEqual(frame2Snapshot, frame1Snapshot, 'animates wave positions across frames');
+  const darkFront = parseRgb(canvas._ctx.ops[canvas._ctx.ops.length - 1].fill);
+  assert.ok(
+    darkFront[2] >= 227 && darkFront[2] > darkFront[1] && darkFront[1] > darkFront[0],
+    `uses official Dark blue ramp (#78A9FF..#2F71E3), got ${canvas._ctx.ops[canvas._ctx.ops.length - 1].fill}`
+  );
+
+  /* 3. Reduced motion freezes animation and cancels active rAF */
+  reducedMotion = true;
+  vm.runInContext('thinkingOrbReducedMq = null; syncAgentLoadingOrbs();', sandbox);
+  assert.equal(activeRafs.size, 0, 'cancels rAF loop under prefers-reduced-motion: reduce');
+  assert.equal(canvas._ctx.ops.length, 208, 'retains static representative frame under reduced motion');
+
+  /* 4. Unmounting [data-testid="agent-loading"] removes slot and keeps rAF at 0 */
+  reducedMotion = false;
+  hosts = [];
+  host.isConnected = false;
+  sandbox.syncAgentLoadingOrbs();
+  assert.equal(activeRafs.size, 0, 'stops rAF immediately when agent-loading unmounts');
+
+  /* 5. Active "正在思考 4s" mounts the same blue orb, and transitions to "已思考 4s" auto-unmount on next frame */
+  const thinkBtn = makeEl('button');
+  const thinkSpan = makeEl('span');
+  thinkSpan.textContent = '正在思考 4s';
+  thinkBtn.appendChild(thinkSpan);
+  thinkingBtns = [thinkBtn];
+
+  sandbox.syncAgentLoadingOrbs();
+  assert.equal(thinkBtn.firstChild.className, 'ag-thinking-orb-slot', 'mounts orb before 正在思考 4s');
+  assert.equal(activeRafs.size, 1, 'starts rAF for active thinking trigger');
+
+  /* Simulate completion ("正在思考 4s" -> "已思考 4s") without DOM childList removal */
+  thinkSpan.textContent = '已思考 4s';
+  const [, thinkTick] = [...activeRafs.entries()][0];
+  activeRafs.clear();
+  thinkTick();
+  assert.equal(thinkBtn.querySelector(':scope > .ag-thinking-orb-slot'), null, 'auto-removes orb as soon as thinking completes');
+  assert.equal(activeRafs.size, 0, 'cancels rAF after completed thinking orb unmounts');
+
+  sandbox.teardownThinkingOrbs();
+});
+
+test('[Idle Task Running Localization & Stop Toggle] localizes S2c/E4c task status strings, mounts official orange running->stop-square toggle, and directly stops running tasks & subagents via Fiber context without opening popover', async () => {
+  const vm = await import('node:vm');
+  const customJs = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
+  const customCss = fs.readFileSync(path.join(REPO, 'user', 'custom.css'), 'utf8');
+  const i18nDict = JSON.parse(fs.readFileSync(path.join(REPO, 'core', 'i18n.json'), 'utf8'));
+
+  /* 1. Verify official project green at rest (#16A34A light, #4ADE80 dark) & orange (#D97706 / #E5994B) stop-square on hover */
+  assert.match(customCss, /\.ag-idle-task-toggle\s*\{[\s\S]*?color:\s*#16A34A\s*!important;/, 'uses official Light green #16A34A at rest');
+  assert.match(
+    customCss,
+    /:is\(html\[data-ag-theme-mode="dark"\]\s+body,\s*body\.dark\)\s+\.ag-idle-task-toggle\s*\{[\s\S]*?color:\s*#4ADE80\s*!important;/,
+    'uses official Dark green #4ADE80 at rest'
+  );
+  assert.match(customCss, /color:\s*#D97706\s*!important;/, 'switches to official Light orange #D97706 on hover');
+  assert.match(customCss, /color:\s*#E5994B\s*!important;/, 'switches to official Dark orange #E5994B on hover');
+  assert.match(
+    customCss,
+    /\[data-testid="idle-status-text"\]:hover\s+\.ag-idle-task-toggle:not\(\[data-stopping="true"\]\)\s+\.ag-idle-task-ico-stop/,
+    'swaps running icon to stop-square icon on hover'
+  );
+
+  /* 2. Extract and verify uxI18nLookup for all task/timer/subagent single & compound phrases */
+  const i18nStart = customJs.indexOf('function translateUxDurationPhrase(rawDur)');
+  const i18nEnd = customJs.indexOf('function uxRestoreAllTranslations(root)');
+  assert.ok(i18nStart > 0 && i18nEnd > i18nStart, 'locates uxI18nLookup slice in user/custom.js');
+  const i18nSlice = customJs.slice(i18nStart, i18nEnd);
+
+  const i18nBox = {
+    UX_RE_EPHEMERAL_SUMMARY: /^__never__$/,
+    UX_RE_EPHEMERAL_ACTIVE: /^__never__$/,
+    UX_EPHEMERAL_NOUN_MAP: {},
+    UX_EPHEMERAL_VERB_MAP: {},
+    UX_RE_RUNNING_FOR: /^Running\s+for\s+(.+)$/i,
+    UX_RE_RUNNING_CMD: /^Running\s+(.+)$/,
+    translateUxEphemeralClause: (x) => x,
+    translateUxQuotaWindow: (x) => x,
+    uxI18nDictCi: Object.fromEntries(Object.entries(i18nDict).map(([k, v]) => [k.toLowerCase(), v])),
+    getUxI18nDict: () => i18nDict
+  };
+  vm.createContext(i18nBox);
+  vm.runInContext(`${i18nSlice}\nthis.lookup = uxI18nLookup;`, i18nBox);
+
+  assert.equal(i18nBox.lookup('1 task running', null), '1 个任务运行中');
+  assert.equal(i18nBox.lookup('3 tasks running', null), '3 个任务运行中');
+  assert.equal(i18nBox.lookup('1 subagent running', null), '1 个子 Agent 运行中');
+  assert.equal(i18nBox.lookup('2 subagents/tasks running', null), '2 个子 Agent/任务运行中');
+  assert.equal(i18nBox.lookup('Waiting for timer, 45s left', null), '正在等待定时器，剩余 45 秒');
+  assert.equal(i18nBox.lookup('Waiting for 2 timers, 1 task running', null), '正在等待 2 个定时器，1 个任务运行中');
+  assert.equal(i18nBox.lookup('2 subagents/tasks running, 1 blocked', null), '2 个子 Agent/任务运行中，1 项待处理');
+  assert.equal(i18nBox.lookup('1 task running — restore split view', null), '1 个任务运行中 — 恢复分栏视图');
+  assert.equal(i18nBox.lookup('No background tasks', null), '暂无后台任务');
+  assert.equal(i18nBox.lookup('Stop Task', null), '停止任务');
+  assert.equal(i18nBox.lookup('Waiting for subagent', null), '正在等待子 Agent');
+
+  /* 3. Extract and verify idle task toggle mounting, Fiber target discovery & click isolation */
+  const toggleStart = customJs.indexOf('const IDLE_STOPPABLE_RAW_RE =');
+  const toggleEnd = customJs.indexOf('function teardownIdleStatusTaskToggles()');
+  assert.ok(toggleStart > 0 && toggleEnd > toggleStart, 'locates idle task toggle slice in user/custom.js');
+  const toggleSlice = customJs.slice(toggleStart, toggleEnd + 'function teardownIdleStatusTaskToggles() {\n    document.querySelectorAll(\'.ag-idle-task-toggle\').forEach((el) => el.remove());\n  }'.length);
+
+  let idleHosts = [];
+  const cancelStepsCalls = [];
+  const cancelSubagentCalls = [];
+  let hostPopoverClicks = 0;
+
+  function makeToggleTestEl(tag, text = '') {
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      tagName: String(tag || 'div').toUpperCase(),
+      nodeType: 1,
+      className: '',
+      innerHTML: '',
+      textContent: text,
+      isConnected: true,
+      children: [],
+      parentElement: null,
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      removeAttribute(k) {
+        attrs.delete(k);
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatchClick() {
+        let stopped = false;
+        const ev = {
+          preventDefault() {},
+          stopPropagation() {
+            stopped = true;
+          },
+          stopImmediatePropagation() {
+            stopped = true;
+          }
+        };
+        for (const fn of listeners.get('click') || []) fn(ev);
+        if (!stopped && this.parentElement && typeof this.parentElement.dispatchClick === 'function') {
+          this.parentElement.dispatchClick();
+        }
+      },
+      appendChild(child) {
+        child.parentElement = this;
+        child.isConnected = this.isConnected;
+        this.children.push(child);
+        return child;
+      },
+      insertBefore(child, ref) {
+        child.parentElement = this;
+        child.isConnected = this.isConnected;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, child);
+        else this.children.push(child);
+        return child;
+      },
+      remove() {
+        if (this.parentElement) {
+          this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+          this.parentElement = null;
+        }
+        this.isConnected = false;
+      },
+      querySelector(sel) {
+        if (sel === ':scope > .ag-idle-task-toggle') {
+          return this.children.find((c) => c.className === 'ag-idle-task-toggle') || null;
+        }
+        return null;
+      }
+    };
+    return el;
+  }
+
+  const serviceCtx = {
+    cancelCascadeSteps(cid, steps) {
+      cancelStepsCalls.push({ cid, steps });
+      return Promise.resolve();
+    },
+    cancelCascadeInvocation(arg) {
+      cancelSubagentCalls.push(arg);
+      return Promise.resolve();
+    }
+  };
+
+  const reduxStore = {
+    dispatch() {},
+    getState() {
+      return {
+        trajectorySummaries: {
+          indexes: { byParent: { 'conv-main-1': { 'sub-running-1': true, 'sub-idle-2': true } } },
+          summaries: {
+            'sub-running-1': { status: 2, killed: false },
+            'sub-idle-2': { status: 1, killed: false }
+          }
+        }
+      };
+    }
+  };
+
+  const toggleSandbox = {
+    Set,
+    Array,
+    Number,
+    String,
+    Boolean,
+    Promise,
+    disposed: false,
+    FEAT: { runningTimer: true, i18n: true },
+    cachedSidebarActionsCtx: null,
+    L: (zh, en) => (toggleSandbox.FEAT.i18n ? zh : en),
+    later: () => 1,
+    cancelLater() {},
+    activeReactFiber: (el) => el && el.__fiber,
+    getLayoutReduxStore: () => reduxStore,
+    window: {
+      location: { pathname: '/c/conv-main-1' },
+      __ag_orig_text_map: null
+    },
+    document: {
+      createElement: makeToggleTestEl,
+      createTreeWalker() {
+        throw new Error('use textContent fallback');
+      },
+      querySelectorAll(sel) {
+        if (sel === '[data-testid="idle-status-text"]') return idleHosts;
+        if (sel === '.ag-idle-task-toggle') {
+          return idleHosts.map((h) => h.querySelector(':scope > .ag-idle-task-toggle')).filter(Boolean);
+        }
+        return [];
+      }
+    }
+  };
+  vm.createContext(toggleSandbox);
+  vm.runInContext(
+    `${toggleSlice}\nthis.syncIdleStatusTaskToggles = syncIdleStatusTaskToggles; this.teardownIdleStatusTaskToggles = teardownIdleStatusTaskToggles;`,
+    toggleSandbox
+  );
+
+  /* Non-stoppable status ("Waiting for your approval" with 0 tasks) should NOT mount a stop toggle */
+  const approvalBtn = makeToggleTestEl('button', 'Waiting for your approval');
+  approvalBtn.__fiber = {
+    memoizedProps: {},
+    return: {
+      memoizedProps: {
+        value: {
+          cascadeContext: {
+            state: {
+              agentStateProvider: { getState: () => ({ conversationId: 'conv-idle', backgroundTasks: [] }) }
+            }
+          }
+        }
+      },
+      return: null
+    }
+  };
+  idleHosts = [approvalBtn];
+  toggleSandbox.syncIdleStatusTaskToggles();
+  assert.equal(approvalBtn.querySelector(':scope > .ag-idle-task-toggle'), null, 'skips stop toggle when nothing is stoppable');
+
+  /* Stoppable "1 个任务运行中" button mounts <span> toggle (avoiding nested <button>), isolates click, and stops tasks + subagents */
+  const taskBtn = makeToggleTestEl('button', '1 个任务运行中');
+  taskBtn.addEventListener('click', () => {
+    hostPopoverClicks += 1;
+  });
+  taskBtn.__fiber = {
+    memoizedProps: {},
+    return: {
+      memoizedProps: {
+        value: {
+          cascadeContext: {
+            state: {
+              agentStateProvider: {
+                getState: () => ({
+                  conversationId: 'conv-main-1',
+                  backgroundTasks: [{ taskSnapshot: { stepIndex: 14 } }, { taskSnapshot: { stepIndex: 19 } }]
+                })
+              }
+            }
+          }
+        }
+      },
+      return: {
+        memoizedProps: { value: serviceCtx },
+        return: null
+      }
+    }
+  };
+
+  idleHosts = [taskBtn];
+  toggleSandbox.syncIdleStatusTaskToggles();
+  const toggleEl = taskBtn.querySelector(':scope > .ag-idle-task-toggle');
+  assert.ok(toggleEl, 'mounts orange running->stop toggle before idle-status-text');
+  assert.equal(toggleEl.tagName, 'SPAN', 'uses <span> inside <button> host to avoid invalid nested <button>');
+  assert.equal(toggleEl.getAttribute('aria-hidden'), 'true', 'marks inner toggle aria-hidden inside <button>');
+  assert.equal(toggleEl.getAttribute('title'), '点击停止全部运行中任务', 'localizes multi-target stop tooltip');
+  assert.match(toggleEl.innerHTML, /ag-idle-task-ico-run[\s\S]*ag-idle-task-ico-stop[\s\S]*<rect\b/, 'renders running ring+play and hover stop-square SVG');
+
+  /* Click the toggle -> stops tasks + running subagent without firing parent popover click */
+  toggleEl.dispatchClick();
+  assert.equal(hostPopoverClicks, 0, 'swallows click propagation so native running-items popover does not open');
+  assert.equal(toggleEl.getAttribute('data-stopping'), 'true', 'marks toggle as stopping immediately');
+  assert.equal(
+    JSON.stringify(cancelStepsCalls),
+    JSON.stringify([{ cid: 'conv-main-1', steps: [14, 19] }]),
+    'calls cancelCascadeSteps with exact conversationId and background task stepIndices'
+  );
+  assert.equal(
+    JSON.stringify(cancelSubagentCalls),
+    JSON.stringify([{ cascadeId: 'sub-running-1', killBackgroundTasks: true }]),
+    'calls cancelCascadeInvocation for active child subagents only (ignoring IDLE subagents)'
+  );
+
+  /* Clicking the status row text itself still triggers parent popover click */
+  taskBtn.dispatchClick();
+  assert.equal(hostPopoverClicks, 1, 'preserves native popover click on the status text button');
+
+  toggleSandbox.teardownIdleStatusTaskToggles();
+  assert.equal(taskBtn.querySelector(':scope > .ag-idle-task-toggle'), null, 'cleanly tears down toggle');
+});
+
+test('[Quota Exhausted Send Button Auto-Unlock] schedules exact resetTime wakeup, refreshes userStatus/setUserStatus in-place preserving Protobuf $typeName & Symbols, and unlocks Send button without switching conversations', async () => {
+  const vm = await import('node:vm');
+  const customJs = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
+
+  const startIdx = customJs.indexOf('let quotaRecoveryTimer = 0;');
+  const endIdx = customJs.indexOf('function onQuotaVisibilityOrFocus()');
+  assert.ok(startIdx > 0 && endIdx > startIdx, 'locates quota recovery send-unlock slice in user/custom.js');
+  const slice = customJs.slice(startIdx, endIdx);
+
+  let nowMs = 1_000_000; /* t = 1000.0s */
+  let timerSeq = 0;
+  const timers = new Map();
+  let getUserStatusCalls = 0;
+  let serverReplyStatus = null;
+
+  const protoBase = { protoMarker: true };
+  const SYM_OD = Symbol('OD');
+  const mkProto = (typeName, fields) => {
+    const obj = Object.create(protoBase);
+    obj.$typeName = typeName;
+    Object.assign(obj, fields);
+    return obj;
+  };
+
+  /* Exhausted model resetting at t = 1005.0s (5000ms in the future) */
+  const initialQi = mkProto('exa.codeium_common_pb.ModelQuotaInfo', {
+    remainingFraction: 0,
+    resetTime: mkProto('google.protobuf.Timestamp', { seconds: 1005n, nanos: 0 })
+  });
+  const initialCfg = mkProto('exa.codeium_common_pb.ClientModelConfig', {
+    label: 'Claude Opus 4.6',
+    quotaInfo: initialQi
+  });
+  const initialCmd = mkProto('exa.codeium_common_pb.CascadeModelConfigData', {
+    clientModelConfigs: [initialCfg]
+  });
+  const initialUs = mkProto('exa.codeium_common_pb.UserStatus', {
+    email: 'dev@example.com',
+    cascadeModelConfigData: initialCmd
+  });
+  initialUs[SYM_OD] = true;
+
+  /* Simulate Antigravity's Reselect `ID([q3a])` + `zpd` `useMemo([..., Ba])` memoization bug */
+  let state = { userStatus: initialUs };
+  const listeners = new Set();
+  const dispatched = [];
+  let memoCmdRef = null;
+  let memoBaRef = null;
+  let memoHasQuota = null;
+
+  function evaluateZpdSendEnabled() {
+    const cmd = state.userStatus.cascadeModelConfigData;
+    if (cmd !== memoCmdRef) {
+      memoCmdRef = cmd;
+      memoBaRef = { ...cmd.clientModelConfigs[0] };
+    }
+    /* `zpd` only recomputes when `memoBaRef` reference changes! */
+    if (memoHasQuota === null || evaluateZpdSendEnabled._lastBa !== memoBaRef) {
+      evaluateZpdSendEnabled._lastBa = memoBaRef;
+      const qi = memoBaRef.quotaInfo;
+      const resetMs = Number(qi.resetTime.seconds) * 1000;
+      const blocked = qi && !(qi.remainingFraction > 0) && !(resetMs < nowMs);
+      memoHasQuota = !blocked;
+    }
+    return memoHasQuota;
+  }
+
+  const store = {
+    getState: () => state,
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    dispatch(action) {
+      dispatched.push(action);
+      if (action && action.type === 'userStatus/setUserStatus' && action.payload) {
+        state = { ...state, userStatus: action.payload };
+      }
+      for (const fn of [...listeners]) fn();
+    }
+  };
+
+  serverReplyStatus = initialUs; /* Simulate Language Server initially still caching the just-expired snapshot */
+  const serviceCtx = {
+    getUserStatus() {
+      getUserStatusCalls += 1;
+      return Promise.resolve({ userStatus: serverReplyStatus });
+    }
+  };
+
+  const sandbox = {
+    Date: { now: () => nowMs, parse: Date.parse },
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Promise,
+    disposed: false,
+    cachedQuotaGroups: null,
+    cachedAgentServiceCtx: serviceCtx,
+    document: { visibilityState: 'visible' },
+    later(fn, ms) {
+      const id = ++timerSeq;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    cancelLater(id) {
+      timers.delete(id);
+    },
+    getLayoutReduxStore: () => store,
+    getActiveInputBox: () => null,
+    findAgentServiceCtxFallback: () => serviceCtx,
+    discoverQuotaService: () => false,
+    fetchQuotaSummary: () => Promise.resolve([])
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(
+    `${slice}\nthis.syncQuotaRecoverySendUnlock = syncQuotaRecoverySendUnlock; this.teardownQuotaRecoverySendUnlock = teardownQuotaRecoverySendUnlock;`,
+    sandbox
+  );
+
+  /* 1. At t = 1000.0s (before resetTime 1005.0s): Send button is disabled, wakeup scheduled at ~5200ms */
+  assert.equal(evaluateZpdSendEnabled(), false, 'send button starts disabled while quota is exhausted');
+  sandbox.syncQuotaRecoverySendUnlock(false);
+  assert.equal(dispatched.length, 0, 'does not unlock before resetTime');
+  assert.equal(timers.size, 1, 'schedules precision wakeup timer for resetTime');
+  const [firstTimer] = [...timers.values()];
+  assert.equal(firstTimer.ms, 5200, 'wakes up 200ms after exact resetTime (5000ms + 200ms)');
+
+  /* 2. Advance wall-clock past resetTime (t = 1005.2s) WITHOUT switching conversations -> verify bug without timer */
+  nowMs = 1_005_200;
+  assert.equal(evaluateZpdSendEnabled(), false, 'reproduces upstream bug: stale useMemo keeps send disabled until state updates');
+
+  /* Fire our scheduled wakeup timer -> immediately unlocks Send button in-place! */
+  timers.clear();
+  firstTimer.fn();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.ok(dispatched.length >= 1, 'dispatches userStatus/setUserStatus upon resetTime');
+  assert.equal(state.userStatus.$typeName, 'exa.codeium_common_pb.UserStatus', 'preserves Protobuf $typeName');
+  assert.equal(Object.getPrototypeOf(state.userStatus), protoBase, 'preserves Protobuf prototype chain');
+  assert.equal(state.userStatus[SYM_OD], true, 'preserves internal Symbol properties on UserStatus');
+  assert.notEqual(state.userStatus.cascadeModelConfigData, initialCmd, 'creates new CascadeModelConfigData ref to bust Reselect');
+  assert.equal(
+    state.userStatus.cascadeModelConfigData.clientModelConfigs[0].quotaInfo.remainingFraction,
+    1,
+    'normalizes expired quotaInfo remainingFraction to 1 even if LS cache still returned past resetTime'
+  );
+  assert.equal(evaluateZpdSendEnabled(), true, 'Send button immediately unlocks in-place without switching conversations!');
+  assert.equal(getUserStatusCalls, 1, 'also queries authoritative getUserStatus() from server');
+
+  /* 3. Clean teardown removes store subscription and timers */
+  sandbox.teardownQuotaRecoverySendUnlock();
+  assert.equal(listeners.size, 0, 'unsubscribes from Redux store on teardown');
+  assert.equal(timers.size, 0, 'clears all pending timers on teardown');
+});
+
+
+

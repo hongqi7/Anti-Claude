@@ -7744,4 +7744,192 @@ button[data-ag-archived-restore-btn="1"]::before {
   transform: rotate(90deg);
 }
 
+/* 会话窗口「正在工作 / Working」（[data-testid="agent-loading"]）与「正在思考 Ns」（[data-testid="thinking-collapsible-trigger"]）前置 3D 波浪丝带点阵球 */
+[data-testid="agent-loading"] {
+  display: flex !important;
+  align-items: center !important;
+  gap: 7px !important;
+  font-family: var(--font-sans) !important;
+}
+
+button[data-testid="thinking-collapsible-trigger"] > .ag-thinking-orb-slot {
+  margin-right: 2px !important;
+}
+
+.ag-thinking-orb-slot {
+  width: 20px !important;
+  height: 20px !important;
+  flex: 0 0 20px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  pointer-events: none !important;
+  user-select: none !important;
+}
+
+.ag-thinking-orb-canvas {
+  width: 20px !important;
+  height: 20px !important;
+  display: block !important;
+  pointer-events: none !important;
+}
+
+@media print {
+  .ag-thinking-orb-slot,
+  .ag-idle-task-toggle {
+    display: none !important;
+  }
+}
+
+/* 会话底栏后台任务运行状态条（[data-testid="idle-status-text"]，如「1 个任务运行中」）前置绿/橙运行停止开关 */
+[data-testid="idle-status-text"] {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  font-family: var(--font-sans) !important;
+}
+
+.ag-idle-task-toggle {
+  position: relative !important;
+  width: 20px !important;
+  height: 20px !important;
+  flex: 0 0 20px !important;
+  margin-left: -2px !important;
+  padding: 0 !important;
+  border: none !important;
+  border-radius: 5px !important;
+  background: transparent !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  cursor: pointer !important;
+  user-select: none !important;
+  color: #16A34A !important;
+  transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1), transform 120ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-idle-task-toggle {
+  color: #4ADE80 !important;
+}
+
+html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-idle-task-toggle:is(:focus-visible, [data-stopping="true"]) {
+  color: #D97706 !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-idle-task-toggle:is(:focus-visible, [data-stopping="true"]) {
+  color: #E5994B !important;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  html:not([data-ag-theme-mode="dark"]) body:not(.dark) [data-testid="idle-status-text"]:hover .ag-idle-task-toggle:not([data-stopping="true"]) {
+    color: #D97706 !important;
+  }
+
+  :is(html[data-ag-theme-mode="dark"] body, body.dark) [data-testid="idle-status-text"]:hover .ag-idle-task-toggle:not([data-stopping="true"]) {
+    color: #E5994B !important;
+  }
+
+  html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-idle-task-toggle:not([data-stopping="true"]):hover {
+    background-color: rgba(217, 119, 6, 0.12) !important;
+    color: #D97706 !important;
+  }
+
+  :is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-idle-task-toggle:not([data-stopping="true"]):hover {
+    background-color: rgba(229, 153, 75, 0.16) !important;
+    color: #E5994B !important;
+  }
+}
+
+.ag-idle-task-toggle:not([data-stopping="true"]):active {
+  transform: scale(0.93) !important;
+}
+
+.ag-idle-task-svg {
+  width: 15px !important;
+  height: 15px !important;
+  display: block !important;
+  overflow: visible !important;
+}
+
+@keyframes agIdleTaskArcSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.ag-idle-task-arc {
+  transform-origin: 8px 8px;
+  animation: agIdleTaskArcSpin 1.35s linear infinite;
+}
+
+.ag-idle-task-ico-run,
+.ag-idle-task-ico-stop {
+  transform-origin: 8px 8px;
+  transition: opacity 140ms cubic-bezier(0.22, 1, 0.36, 1), transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ag-idle-task-ico-run {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.ag-idle-task-ico-stop {
+  opacity: 0;
+  transform: scale(0.76);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  [data-testid="idle-status-text"]:hover .ag-idle-task-toggle:not([data-stopping="true"]) .ag-idle-task-ico-run,
+  .ag-idle-task-toggle:not([data-stopping="true"]):hover .ag-idle-task-ico-run {
+    opacity: 0;
+    transform: scale(0.76);
+  }
+
+  [data-testid="idle-status-text"]:hover .ag-idle-task-toggle:not([data-stopping="true"]) .ag-idle-task-ico-stop,
+  .ag-idle-task-toggle:not([data-stopping="true"]):hover .ag-idle-task-ico-stop {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.ag-idle-task-toggle:not([data-stopping="true"]):focus-visible .ag-idle-task-ico-run {
+  opacity: 0;
+  transform: scale(0.76);
+}
+
+.ag-idle-task-toggle:not([data-stopping="true"]):focus-visible .ag-idle-task-ico-stop {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.ag-idle-task-toggle[data-stopping="true"] {
+  opacity: 0.68 !important;
+  cursor: default !important;
+  pointer-events: none !important;
+}
+
+.ag-idle-task-toggle[data-stopping="true"] .ag-idle-task-arc {
+  animation-duration: 0.75s !important;
+}
+
+.ag-idle-task-toggle[data-stopping="true"] .ag-idle-task-play {
+  opacity: 0 !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ag-idle-task-arc {
+    animation: none !important;
+  }
+
+  .ag-idle-task-toggle,
+  .ag-idle-task-ico-run,
+  .ag-idle-task-ico-stop {
+    transition: none !important;
+  }
+}
+
+
 

@@ -1820,5 +1820,18 @@
   "End Live chat": "结束实时语音",
   "Custom Theme": "自定义主题",
   "Customize Theme": "自定义主题",
-  "Artifact Width": "成品显示宽度"
+  "Artifact Width": "成品显示宽度",
+  "Background Task": "后台任务",
+  "Background task": "后台任务",
+  "No background tasks": "暂无后台任务",
+  "Stop Task": "停止任务",
+  "Waiting for subagent": "正在等待子 Agent",
+  "Subagent needs approval": "子 Agent 等待批准",
+  "Question waiting": "等待回答问题",
+  "Canceling": "正在取消",
+  "Unread": "未读",
+  "Unread message": "未读消息",
+  "Copy command": "复制命令",
+  "Show full command": "展开完整命令",
+  "Collapse command": "收起命令"
 }
