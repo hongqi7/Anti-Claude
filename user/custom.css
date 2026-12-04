@@ -3729,6 +3729,129 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-seg-btn[aria-check
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.32) !important;
 }
 
+.ag-cux-upd-row {
+  flex-wrap: wrap !important;
+}
+
+.ag-cux-upd-title-row {
+  display: flex !important;
+  align-items: center !important;
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+}
+
+.ag-cux-upd-badge {
+  display: inline-flex !important;
+  align-items: center !important;
+  padding: 2px 8px !important;
+  border-radius: 999px !important;
+  font-size: 11.5px !important;
+  font-weight: 500 !important;
+  line-height: 1.3 !important;
+}
+
+.ag-cux-upd-badge[data-tone="muted"] {
+  background-color: rgba(31, 30, 29, 0.07) !important;
+  color: #575652 !important;
+}
+
+.ag-cux-upd-badge[data-tone="ok"] {
+  background-color: rgba(26, 135, 84, 0.11) !important;
+  color: #17784B !important;
+}
+
+.ag-cux-upd-badge[data-tone="update"] {
+  background-color: rgba(47, 117, 195, 0.13) !important;
+  color: #2460A8 !important;
+}
+
+.ag-cux-upd-badge[data-tone="err"] {
+  background-color: rgba(220, 38, 38, 0.10) !important;
+  color: #C93B3B !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-cux-upd-badge[data-tone="muted"] {
+  background-color: rgba(255, 255, 255, 0.08) !important;
+  color: #C7C6C0 !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-cux-upd-badge[data-tone="ok"] {
+  background-color: rgba(76, 195, 138, 0.15) !important;
+  color: #5CD098 !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-cux-upd-badge[data-tone="update"] {
+  background-color: rgba(120, 169, 255, 0.18) !important;
+  color: #82B3FF !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-cux-upd-badge[data-tone="err"] {
+  background-color: rgba(240, 106, 106, 0.15) !important;
+  color: #F48080 !important;
+}
+
+.ag-cux-upd-actions {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  flex-shrink: 0 !important;
+}
+
+.ag-cux-upd-btn {
+  appearance: none !important;
+  height: 32px !important;
+  padding: 0 12px !important;
+  border-radius: 8px !important;
+  border: 1px solid rgba(31, 30, 29, 0.14) !important;
+  background-color: #F5F5F3 !important;
+  color: #191918 !important;
+  font-family: var(--font-sans) !important;
+  font-size: 12.5px !important;
+  font-weight: 500 !important;
+  cursor: pointer !important;
+  white-space: nowrap !important;
+  transition: background-color 120ms ease, opacity 120ms ease !important;
+}
+
+.ag-cux-upd-btn:hover:not(:disabled) {
+  background-color: #EAE9E4 !important;
+}
+
+.ag-cux-upd-btn:disabled {
+  opacity: 0.55 !important;
+  cursor: default !important;
+}
+
+.ag-cux-upd-btn-primary {
+  border-color: transparent !important;
+  background-color: #191918 !important;
+  color: #FFFFFF !important;
+}
+
+.ag-cux-upd-btn-primary:hover:not(:disabled) {
+  background-color: #2E2E2B !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-cux-upd-btn {
+  background-color: #353532 !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: #ECECEA !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-cux-upd-btn:hover:not(:disabled) {
+  background-color: #41413E !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-cux-upd-btn-primary {
+  background-color: #FAF9F5 !important;
+  border-color: transparent !important;
+  color: #191918 !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-cux-upd-btn-primary:hover:not(:disabled) {
+  background-color: #E7E6E1 !important;
+}
+
 
 /* ============================================================================
  * 10. Claude-Style Projects Workspace & Pure-Local Context Modal
@@ -4459,8 +4582,9 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-seg-btn[aria-check
   border-radius: 14px !important;
 }
 
-/* Modal overlay (Claude "Use an existing folder" style) */
-#ag-claude-project-modal {
+/* Modal overlay (Claude "Use an existing folder" & In-App Update styles) */
+#ag-claude-project-modal,
+#ag-claude-update-modal {
   position: fixed !important;
   inset: 0 !important;
   z-index: 2147483640 !important;
@@ -4473,7 +4597,7 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-seg-btn[aria-check
   font-family: var(--font-sans) !important;
 }
 
-#ag-claude-project-modal .ag-pm-dialog {
+:is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-dialog {
   width: 100% !important;
   max-width: 540px !important;
   max-height: calc(100vh - 48px) !important;
@@ -4490,43 +4614,43 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-seg-btn[aria-check
   box-sizing: border-box !important;
 }
 
-#ag-claude-project-modal :is(h2, p, label, span, button, div) {
+:is(#ag-claude-project-modal, #ag-claude-update-modal) :is(h2, p, label, span, button, div) {
   font-family: var(--font-sans) !important;
   -webkit-font-smoothing: antialiased !important;
 }
 
-:is(html[data-ag-theme-mode="dark"] body, body.dark) #ag-claude-project-modal .ag-pm-dialog {
+:is(html[data-ag-theme-mode="dark"] body, body.dark) :is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-dialog {
   background-color: #2A2A28 !important;
   color: #ECECEA !important;
   border-color: rgba(255, 255, 255, 0.12) !important;
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55) !important;
 }
 
-#ag-claude-project-modal .ag-pm-hdr {
+:is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-hdr {
   display: flex !important;
   align-items: center !important;
   justify-content: space-between !important;
   gap: 12px !important;
 }
 
-#ag-claude-project-modal .ag-pm-title-wrap {
+:is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-title-wrap {
   display: flex !important;
   align-items: center !important;
   gap: 8px !important;
   min-width: 0 !important;
 }
 
-#ag-claude-project-modal .ag-pm-icon {
+:is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-icon {
   display: inline-flex !important;
   color: #575652 !important;
   flex-shrink: 0 !important;
 }
 
-:is(html[data-ag-theme-mode="dark"] body, body.dark) #ag-claude-project-modal .ag-pm-icon {
+:is(html[data-ag-theme-mode="dark"] body, body.dark) :is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-icon {
   color: #B4B3AE !important;
 }
 
-#ag-claude-project-modal .ag-pm-title {
+:is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-title {
   margin: 0 !important;
   font-size: 16.5px !important;
   font-weight: 500 !important;
@@ -4536,7 +4660,7 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-seg-btn[aria-check
   white-space: nowrap !important;
 }
 
-#ag-claude-project-modal .ag-pm-close {
+:is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-close {
   width: 28px !important;
   height: 28px !important;
   border-radius: 8px !important;
@@ -4548,7 +4672,7 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-seg-btn[aria-check
   cursor: pointer !important;
 }
 
-#ag-claude-project-modal .ag-pm-close:hover {
+:is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-close:hover {
   background-color: rgba(31, 30, 29, 0.06) !important;
   color: #191918 !important;
 }
@@ -4666,7 +4790,7 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-seg-btn[aria-check
   color: #7D7C77 !important;
 }
 
-#ag-claude-project-modal .ag-pm-error {
+:is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-error {
   margin: 8px 0 !important;
   padding: 8px 10px !important;
   border-radius: 8px !important;
@@ -4761,7 +4885,7 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-seg-btn[aria-check
   color: #DC2626 !important;
 }
 
-#ag-claude-project-modal .ag-pm-footer {
+:is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-footer {
   display: flex !important;
   align-items: center !important;
   justify-content: flex-end !important;
@@ -4769,18 +4893,18 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-seg-btn[aria-check
   margin-top: 18px !important;
 }
 
-#ag-claude-project-modal .ag-pm-footer.ag-pm-footer-split {
+:is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-footer.ag-pm-footer-split {
   justify-content: space-between !important;
 }
 
-#ag-claude-project-modal .ag-pm-footer-actions {
+:is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-footer-actions {
   display: inline-flex !important;
   align-items: center !important;
   gap: 8px !important;
   margin-left: auto !important;
 }
 
-#ag-claude-project-modal .ag-pm-reveal-link {
+:is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-reveal-link {
   padding: 4px 8px !important;
   margin-left: -6px !important;
   border-radius: 7px !important;
@@ -4791,21 +4915,21 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-seg-btn[aria-check
   cursor: pointer !important;
 }
 
-#ag-claude-project-modal .ag-pm-reveal-link:hover {
+:is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-reveal-link:hover {
   background-color: rgba(31, 30, 29, 0.06) !important;
   color: #191918 !important;
 }
 
-:is(html[data-ag-theme-mode="dark"] body, body.dark) #ag-claude-project-modal .ag-pm-reveal-link {
+:is(html[data-ag-theme-mode="dark"] body, body.dark) :is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-reveal-link {
   color: #9A9994 !important;
 }
 
-:is(html[data-ag-theme-mode="dark"] body, body.dark) #ag-claude-project-modal .ag-pm-reveal-link:hover {
+:is(html[data-ag-theme-mode="dark"] body, body.dark) :is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-reveal-link:hover {
   background-color: rgba(255, 255, 255, 0.08) !important;
   color: #ECECEA !important;
 }
 
-#ag-claude-project-modal .ag-pm-secondary-btn {
+:is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-secondary-btn {
   height: 36px !important;
   padding: 0 14px !important;
   border-radius: 10px !important;
@@ -4817,13 +4941,13 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-seg-btn[aria-check
   cursor: pointer !important;
 }
 
-:is(html[data-ag-theme-mode="dark"] body, body.dark) #ag-claude-project-modal .ag-pm-secondary-btn {
+:is(html[data-ag-theme-mode="dark"] body, body.dark) :is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-secondary-btn {
   background-color: #353532 !important;
   border-color: rgba(255, 255, 255, 0.12) !important;
   color: #FAF9F5 !important;
 }
 
-#ag-claude-project-modal .ag-pm-primary-btn {
+:is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-primary-btn {
   height: 36px !important;
   padding: 0 16px !important;
   border-radius: 10px !important;
@@ -4835,14 +4959,121 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-seg-btn[aria-check
   cursor: pointer !important;
 }
 
-#ag-claude-project-modal .ag-pm-primary-btn:disabled {
+:is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-primary-btn:disabled {
   opacity: 0.5 !important;
   cursor: default !important;
 }
 
-:is(html[data-ag-theme-mode="dark"] body, body.dark) #ag-claude-project-modal .ag-pm-primary-btn {
+:is(html[data-ag-theme-mode="dark"] body, body.dark) :is(#ag-claude-project-modal, #ag-claude-update-modal) .ag-pm-primary-btn {
   background-color: #FAF9F5 !important;
   color: #191918 !important;
+}
+
+#ag-claude-update-modal .ag-upd-ver-row {
+  display: flex !important;
+  align-items: center !important;
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+  margin-top: 14px !important;
+}
+
+#ag-claude-update-modal .ag-upd-ver-pill {
+  padding: 4px 10px !important;
+  border-radius: 8px !important;
+  background-color: rgba(31, 30, 29, 0.06) !important;
+  font-size: 12.5px !important;
+  font-variant-numeric: tabular-nums !important;
+}
+
+#ag-claude-update-modal .ag-upd-ver-new {
+  background-color: rgba(47, 117, 195, 0.12) !important;
+  color: #2460A8 !important;
+  font-weight: 500 !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) #ag-claude-update-modal .ag-upd-ver-pill {
+  background-color: rgba(255, 255, 255, 0.07) !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) #ag-claude-update-modal .ag-upd-ver-new {
+  background-color: rgba(120, 169, 255, 0.16) !important;
+  color: #82B3FF !important;
+}
+
+#ag-claude-update-modal .ag-upd-arrow,
+#ag-claude-update-modal .ag-upd-behind {
+  font-size: 12px !important;
+  color: var(--muted-foreground, #73726C) !important;
+}
+
+#ag-claude-update-modal .ag-upd-commits-label {
+  margin-top: 14px !important;
+  margin-bottom: 6px !important;
+  font-size: 12.5px !important;
+  font-weight: 500 !important;
+  color: var(--muted-foreground, #73726C) !important;
+}
+
+#ag-claude-update-modal .ag-upd-commits {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 6px !important;
+  max-height: 190px !important;
+  overflow-y: auto !important;
+  padding: 10px 12px !important;
+  border-radius: 10px !important;
+  background-color: #F6F6F4 !important;
+  border: 1px solid rgba(31, 30, 29, 0.08) !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) #ag-claude-update-modal .ag-upd-commits {
+  background-color: #212120 !important;
+  border-color: rgba(255, 255, 255, 0.10) !important;
+}
+
+#ag-claude-update-modal .ag-upd-commit-row {
+  display: flex !important;
+  align-items: baseline !important;
+  gap: 8px !important;
+  font-size: 12.5px !important;
+  line-height: 1.45 !important;
+}
+
+#ag-claude-update-modal .ag-upd-sha {
+  font-family: var(--font-mono, ui-monospace, monospace) !important;
+  font-size: 11.5px !important;
+  padding: 1px 5px !important;
+  border-radius: 5px !important;
+  background-color: rgba(31, 30, 29, 0.07) !important;
+  flex-shrink: 0 !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) #ag-claude-update-modal .ag-upd-sha {
+  background-color: rgba(255, 255, 255, 0.10) !important;
+}
+
+#ag-claude-update-modal .ag-upd-subj {
+  min-width: 0 !important;
+  word-break: break-word !important;
+}
+
+#ag-claude-update-modal .ag-upd-commit-empty {
+  font-size: 12.5px !important;
+  color: var(--muted-foreground, #73726C) !important;
+}
+
+#ag-claude-update-modal .ag-upd-status {
+  margin-top: 10px !important;
+  padding: 8px 10px !important;
+  border-radius: 8px !important;
+  background-color: rgba(47, 117, 195, 0.10) !important;
+  color: #2460A8 !important;
+  font-size: 12.5px !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) #ag-claude-update-modal .ag-upd-status {
+  background-color: rgba(120, 169, 255, 0.15) !important;
+  color: #82B3FF !important;
 }
 
 

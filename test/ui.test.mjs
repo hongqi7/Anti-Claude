@@ -21,10 +21,10 @@ const SRC = fs
   .readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8')
   .replace(
     /\}\)\(\);\s*$/,
-    'window.__t = { scheduleSync, syncStepStream, dispose, parseAndSlimMetricsPayload, cacheTierForRate, detectCompactStatus, triggerConversationCompact }; })();'
+    'window.__t = { scheduleSync, syncStepStream, dispose, parseAndSlimMetricsPayload, cacheTierForRate, detectCompactStatus, triggerConversationCompact, triggerPluginUpdateCheck, initPluginUpdateWatchers }; })();'
   );
 
-function mount(html, { modules = {}, dict = null, config = null } = {}) {
+function mount(html, { modules = {}, dict = null, config = null, beforeEval = null } = {}) {
   const dom = new JSDOM(`<!doctype html><body>${html}</body>`, {
     runScripts: 'outside-only',
     url: 'http://127.0.0.1/c/abcd-1234',
@@ -46,6 +46,7 @@ function mount(html, { modules = {}, dict = null, config = null } = {}) {
     dict: dict || undefined,
     onCleanup: (fn) => cleanups.push(fn)
   };
+  if (typeof beforeEval === 'function') beforeEval(window);
   window.eval(SRC);
   const flushFrames = () => {
     for (let i = 0; i < 10 && queue.size; i++) {
@@ -3023,4 +3024,262 @@ test('fileCards: toggle button, scroll close, keyboard nav, thinking exclusion, 
 
   h.cleanups.forEach((fn) => fn());
   h.close();
+});
+
+test('pluginUpdater: Settings bottom check section, startup/periodic popup, Skip/Remind/Update actions', { skip }, async () => {
+  const settingsHtml = `
+    <div data-testid="settings-dialog">
+      <div data-testid="settings-sidebar">
+        <button data-testid="settings-nav-item-Appearance">Appearance</button>
+      </div>
+      <div data-testid="settings-content"><div>Panel</div></div>
+    </div>
+  `;
+  const rpcLog = [];
+  let stateObj = {
+    ok: true,
+    currentVersion: '3.1.16',
+    remoteVersion: '3.1.17',
+    localSha: 'aaa1111',
+    localFullSha: 'aaa1111000000000000000000000000000000000',
+    remoteSha: 'bbb2222',
+    remoteFullSha: 'bbb2222000000000000000000000000000000000',
+    branch: 'main',
+    targetRef: 'origin/main',
+    hasUpdate: true,
+    behindCount: 2,
+    commits: [
+      { sha: 'bbb2222', subject: 'feat: polish sidebar spacing' },
+      { sha: 'ccc3333', subject: 'fix: handle CJK clipboard paste' }
+    ],
+    isDirty: false,
+    canAutoApply: true,
+    skippedRef: '',
+    isSkipped: false,
+    lastCheckAt: Date.now() - 13 * 60 * 60 * 1000,
+    lastCheckOk: true
+  };
+
+  const h = mount(settingsHtml, {
+    modules: { i18n: false },
+    beforeEval: (win) => {
+      win.__agProjectCall = async (action, payload) => {
+        rpcLog.push({ action, payload });
+        if (action === 'getPluginUpdateState') return { ...stateObj };
+        if (action === 'checkPluginUpdates') {
+          stateObj = { ...stateObj, lastCheckAt: Date.now(), isSkipped: Boolean(stateObj.skippedRef && stateObj.skippedRef === stateObj.remoteFullSha) };
+          return { ...stateObj };
+        }
+        if (action === 'skipPluginUpdate') {
+          stateObj = { ...stateObj, skippedRef: payload.ref, isSkipped: true };
+          return { ok: true, skippedRef: payload.ref };
+        }
+        if (action === 'applyPluginUpdate') {
+          stateObj = {
+            ...stateObj,
+            currentVersion: '3.1.17',
+            localSha: 'bbb2222',
+            hasUpdate: false,
+            behindCount: 0,
+            commits: [],
+            skippedRef: '',
+            isSkipped: false
+          };
+          return { ok: true, updated: true, previousVersion: '3.1.16', newVersion: '3.1.17', previousSha: 'aaa1111', newSha: 'bbb2222' };
+        }
+        return { ok: true };
+      };
+    }
+  });
+
+  try {
+    /* Session check key is only marked after startup check completes cleanly (not prematurely) */
+    assert.equal(h.window.sessionStorage.getItem('ag-ac-update-session-checked'), null);
+    await h.microtasks();
+
+    /* Open Settings -> UI Enhancements -> bottom Updates section is rendered */
+    const navBtn = h.doc.getElementById('ag-claude-ux-settings-nav')?.querySelector('button');
+    assert.ok(navBtn);
+    navBtn.click();
+    const panel = h.doc.getElementById('ag-claude-ux-settings-panel');
+    const wrap = panel.querySelector('.ag-cux-settings-wrap');
+    const updSection = wrap.querySelector('[data-ag-cux-update-section="1"]');
+    assert.ok(updSection, 'Updates & Version section renders at bottom of Settings');
+    assert.equal(wrap.lastElementChild, updSection, 'Updates section is the last block in Settings');
+    assert.ok(updSection.querySelector('[data-ag-cux-check-update="1"]'));
+
+    /* Manual check triggers force=true and pops up #ag-claude-update-modal */
+    updSection.querySelector('[data-ag-cux-check-update="1"]').click();
+    await h.microtasks();
+    await h.microtasks();
+    assert.ok(rpcLog.some((x) => x.action === 'checkPluginUpdates' && x.payload.force === true && x.payload.reason === 'manual'));
+    let modal = h.doc.getElementById('ag-claude-update-modal');
+    assert.ok(modal, 'update popup opens when update is found');
+    assert.match(modal.textContent, /v3\.1\.16[\s\S]*v3\.1\.17/);
+    assert.match(modal.textContent, /feat: polish sidebar spacing/);
+
+    /* Clicking close (×) also suppresses automatic popups for same SHA in current session */
+    modal.querySelector('[data-ag-upd-close]').click();
+    assert.equal(h.doc.getElementById('ag-claude-update-modal'), null);
+    await h.window.__t.triggerPluginUpdateCheck({ force: false, reason: 'periodic', openModalOnUpdate: true });
+    assert.equal(h.doc.getElementById('ag-claude-update-modal'), null, 'closing popup remembers remind-later for current session');
+
+    /* Manual check still opens modal despite Remind Later, and Skip Version calls skipPluginUpdate */
+    updSection.querySelector('[data-ag-cux-check-update="1"]').click();
+    await h.microtasks();
+    await h.microtasks();
+    modal = h.doc.getElementById('ag-claude-update-modal');
+    assert.ok(modal);
+    modal.querySelector('[data-ag-upd-skip]').click();
+    await h.microtasks();
+    assert.ok(rpcLog.some((x) => x.action === 'skipPluginUpdate' && x.payload.ref === stateObj.remoteFullSha));
+    assert.equal(h.doc.getElementById('ag-claude-update-modal'), null);
+
+    /* Skipped version does not auto-popup even if Remind Later ref changes */
+    h.window.__agAcUpdateRemindLaterRef = '';
+    await h.window.__t.triggerPluginUpdateCheck({ force: false, reason: 'startup', openModalOnUpdate: true });
+    assert.equal(h.doc.getElementById('ag-claude-update-modal'), null, 'skipped version suppresses auto popup');
+
+    /* Manual View Update on skipped version offers Resume reminders -> restores Skip button */
+    updSection.querySelector('[data-ag-cux-open-update]').click();
+    modal = h.doc.getElementById('ag-claude-update-modal');
+    assert.ok(modal);
+    const unskipBtn = modal.querySelector('[data-ag-upd-unskip]');
+    assert.ok(unskipBtn, 'skipped state shows Resume reminders button');
+    unskipBtn.click();
+    await h.microtasks();
+    assert.ok(rpcLog.some((x) => x.action === 'skipPluginUpdate' && x.payload.ref === ''));
+    assert.ok(h.doc.querySelector('#ag-claude-update-modal [data-ag-upd-skip]'), 'unskipping restores Skip button');
+
+    /* Update now calls applyPluginUpdate and transitions Settings badge cleanly */
+    h.doc.querySelector('#ag-claude-update-modal [data-ag-upd-apply]').click();
+    await h.microtasks();
+    await h.microtasks();
+    assert.ok(rpcLog.some((x) => x.action === 'applyPluginUpdate'));
+    assert.equal(h.doc.getElementById('ag-claude-update-modal'), null, 'modal closes after update applies');
+    assert.match(updSection.textContent, /3\.1\.17/);
+  } finally {
+    h.cleanups.forEach((fn) => fn());
+    h.close();
+  }
+});
+
+test('daemon plugin update helpers: startup/12h periodic check, skip tracking, dirty/branch guards, and ff-only apply', async () => {
+  const { pathToFileURL } = await import('node:url');
+  const osMod = await import('node:os');
+  const daemon = await import(pathToFileURL(path.join(REPO, 'core', 'daemon.mjs')).href);
+
+  const tmpRepo = fs.mkdtempSync(path.join(osMod.tmpdir(), 'ac-updater-'));
+  const stateFile = path.join(tmpRepo, 'update-state.json');
+  try {
+    fs.mkdirSync(path.join(tmpRepo, '.git'));
+    fs.writeFileSync(path.join(tmpRepo, 'package.json'), JSON.stringify({ version: '3.1.16' }), 'utf8');
+    fs.writeFileSync(path.join(tmpRepo, 'install.mjs'), '//', 'utf8');
+    fs.mkdirSync(path.join(tmpRepo, 'core'));
+    fs.mkdirSync(path.join(tmpRepo, 'user'));
+    fs.mkdirSync(path.join(tmpRepo, 'rules'));
+    fs.writeFileSync(path.join(tmpRepo, 'core', 'daemon.mjs'), '//', 'utf8');
+    fs.writeFileSync(path.join(tmpRepo, 'core', 'runtime.js'), '//', 'utf8');
+    fs.writeFileSync(path.join(tmpRepo, 'core', 'base.css'), '', 'utf8');
+    fs.writeFileSync(path.join(tmpRepo, 'user', 'custom.js'), '//', 'utf8');
+    fs.writeFileSync(path.join(tmpRepo, 'user', 'custom.css'), '', 'utf8');
+    fs.writeFileSync(path.join(tmpRepo, 'rules', 'claude-execution-sync.md'), '# rule', 'utf8');
+
+    let branch = 'main';
+    let canFf = true;
+    let dirty = '';
+    let behind = '2';
+    let remoteFull = '2222222222222222222222222222222222222222';
+    let remoteShort = '2222222';
+    let localFull = '1111111111111111111111111111111111111111';
+    let localShort = '1111111';
+    let remoteVer = '3.1.17';
+    let fetchCount = 0;
+
+    const mockGit = async (args) => {
+      const cmd = args.join(' ');
+      if (cmd === 'rev-parse --abbrev-ref HEAD') return { ok: true, stdout: branch };
+      if (cmd === 'rev-parse HEAD') return { ok: true, stdout: localFull };
+      if (cmd === 'rev-parse --short HEAD') return { ok: true, stdout: localShort };
+      if (cmd === 'status --porcelain') return { ok: true, stdout: dirty };
+      if (cmd === 'fetch origin main --quiet') {
+        fetchCount += 1;
+        return { ok: true, stdout: '' };
+      }
+      if (cmd === 'rev-parse origin/main') return { ok: true, stdout: remoteFull };
+      if (cmd === 'rev-parse --short origin/main') return { ok: true, stdout: remoteShort };
+      if (cmd === 'rev-list --count HEAD..origin/main') return { ok: true, stdout: behind };
+      if (cmd.startsWith('log ')) return { ok: true, stdout: '2222222\tfeat: release 3.1.17\n3333333\tfix: minor bug' };
+      if (cmd === 'show origin/main:package.json') return { ok: true, stdout: JSON.stringify({ version: remoteVer }) };
+      if (cmd === 'merge-base --is-ancestor HEAD origin/main') return { ok: canFf, stdout: '' };
+      if (cmd === 'merge --ff-only origin/main --quiet') {
+        localFull = remoteFull;
+        localShort = remoteShort;
+        behind = '0';
+        fs.writeFileSync(path.join(tmpRepo, 'package.json'), JSON.stringify({ version: remoteVer }), 'utf8');
+        return { ok: true, stdout: '' };
+      }
+      return { ok: false, error: `unexpected_git:${cmd}` };
+    };
+
+    const t0 = 1_700_000_000_000;
+    const r1 = await daemon.checkPluginUpdates({ force: false, reason: 'startup' }, { repoRoot: tmpRepo, stateFile, gitRunner: mockGit, now: () => t0 });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.hasUpdate, true);
+    assert.equal(r1.behindCount, 2);
+    assert.equal(r1.remoteVersion, '3.1.17');
+    assert.equal(r1.commits.length, 2);
+    assert.equal(fetchCount, 1);
+
+    /* Periodic check within 12h uses cache without git fetch */
+    const rCached = await daemon.checkPluginUpdates(
+      { force: false, reason: 'periodic' },
+      { repoRoot: tmpRepo, stateFile, gitRunner: mockGit, now: () => t0 + 2 * 60 * 60 * 1000 }
+    );
+    assert.equal(rCached.cached, true);
+    assert.equal(fetchCount, 1);
+
+    /* Periodic check >= 12h fetches again */
+    await daemon.checkPluginUpdates(
+      { force: false, reason: 'periodic' },
+      { repoRoot: tmpRepo, stateFile, gitRunner: mockGit, now: () => t0 + daemon.UPDATE_CHECK_INTERVAL_MS + 1000 }
+    );
+    assert.equal(fetchCount, 2);
+
+    /* Skip version persists until remote SHA changes */
+    daemon.skipPluginUpdateVersion(remoteFull, { stateFile });
+    const rSkip = await daemon.checkPluginUpdates({ force: true, reason: 'manual' }, { repoRoot: tmpRepo, stateFile, gitRunner: mockGit, now: () => t0 + daemon.UPDATE_CHECK_INTERVAL_MS + 2000 });
+    assert.equal(rSkip.isSkipped, true);
+
+    /* Dirty repo blocks applyPluginUpdate safely */
+    dirty = ' M user/custom.js';
+    const dirtyRes = await daemon.applyPluginUpdate({ repoRoot: tmpRepo, stateFile, gitRunner: mockGit, runSyncUpgrade: false });
+    assert.equal(dirtyRes.ok, false);
+    assert.equal(dirtyRes.error, 'dirty_worktree');
+
+    /* Diverged local branch (even main) disables auto apply cleanly */
+    dirty = '';
+    branch = 'feat/custom';
+    canFf = false;
+    const brRes = await daemon.applyPluginUpdate({ repoRoot: tmpRepo, stateFile, gitRunner: mockGit, runSyncUpgrade: false });
+    assert.equal(brRes.ok, false);
+    assert.equal(brRes.error, 'non_main_branch:feat/custom');
+
+    branch = 'main';
+    canFf = false;
+    const divMainCheck = await daemon.checkPluginUpdates({ force: true, reason: 'manual' }, { repoRoot: tmpRepo, stateFile, gitRunner: mockGit, now: () => t0 + daemon.UPDATE_CHECK_INTERVAL_MS + 3000 });
+    assert.equal(divMainCheck.canAutoApply, false);
+
+    /* Clean main branch applies ff-only update cleanly */
+    canFf = true;
+    const okRes = await daemon.applyPluginUpdate({ repoRoot: tmpRepo, stateFile, gitRunner: mockGit, runSyncUpgrade: false });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.updated, true);
+    assert.equal(okRes.newVersion, '3.1.17');
+    const stAfter = daemon.getCachedPluginUpdateState({ repoRoot: tmpRepo, stateFile });
+    assert.equal(stAfter.hasUpdate, false);
+    assert.equal(stAfter.isSkipped, false);
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
 });

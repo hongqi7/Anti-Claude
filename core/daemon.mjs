@@ -49,6 +49,7 @@ const USER_DIR = path.resolve(
 );
 const PID_FILE = path.join(STATE_DIR, 'daemon.pid');
 const UI_PREFS_FILE = path.join(STATE_DIR, 'ui-prefs.json');
+const UPDATE_STATE_FILE = path.join(STATE_DIR, 'update-state.json');
 const BASE_CONFIG_FILE = path.join(STATE_DIR, 'base', 'config.json');
 const CORE_BASE_CSS_FILE = path.join(__dirname, 'base.css');
 const CORE_I18N_FILE = path.join(__dirname, 'i18n.json');
@@ -3773,6 +3774,402 @@ export function readConversationFileContent(rawPath) {
   }
 }
 
+/* -------------------------------------------------------------------------- */
+/* 4e. Plugin Self-Update Check & In-App Upgrade (origin/main)                */
+/* -------------------------------------------------------------------------- */
+
+export const UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
+const UPDATE_STARTUP_DEDUPE_MS = 30 * 1000;
+
+let updateCheckInFlight = null;
+let updateApplyInFlight = null;
+
+function readUpdateStateFile(stateFile = UPDATE_STATE_FILE) {
+  const st = readJsonOrFallback(stateFile, {});
+  return st && typeof st === 'object' ? st : {};
+}
+
+function writeUpdateStateFile(state, stateFile = UPDATE_STATE_FILE) {
+  try {
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    const tmp = `${stateFile}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+    fs.renameSync(tmp, stateFile);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readRepoPkgVersion(repoRoot = REPO_ROOT) {
+  const pkg = readJsonOrFallback(path.join(repoRoot, 'package.json'), {});
+  return typeof pkg?.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.0.0';
+}
+
+function execUpdateGitAsync(args, { cwd = REPO_ROOT, timeout = 15000 } = {}) {
+  return new Promise((resolve) => {
+    execFile(
+      'git',
+      ['-C', cwd, ...args],
+      { encoding: 'utf8', timeout, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) {
+          const msg = String(stderr || err.message || err).trim();
+          return resolve({ ok: false, stdout: String(stdout || ''), stderr: String(stderr || ''), error: msg });
+        }
+        resolve({ ok: true, stdout: String(stdout || ''), stderr: String(stderr || ''), error: '' });
+      }
+    );
+  });
+}
+
+function parseCommitLogLines(raw) {
+  return String(raw || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const tab = line.indexOf('\t');
+      if (tab === -1) return { sha: '', subject: line };
+      return { sha: line.slice(0, tab).trim(), subject: line.slice(tab + 1).trim() };
+    });
+}
+
+function buildUpdatePayloadFromState(st, extra = {}) {
+  const hasUpdate = Boolean(st?.behindCount > 0);
+  const remoteSha = String(st?.lastRemoteFullSha || '');
+  const remoteVersion = String(st?.lastRemoteVersion || '');
+  const skippedRef = String(st?.skippedRef || '');
+  const isSkipped = Boolean(
+    hasUpdate && skippedRef && (skippedRef === remoteSha || (remoteVersion && skippedRef === `v:${remoteVersion}:${remoteSha}`))
+  );
+  return Object.assign(
+    {
+      ok: st?.lastCheckOk !== false,
+      currentVersion: String(st?.lastLocalVersion || readRepoPkgVersion()),
+      remoteVersion,
+      localSha: String(st?.lastLocalSha || ''),
+      localFullSha: String(st?.lastLocalFullSha || ''),
+      remoteSha: String(st?.lastRemoteSha || ''),
+      remoteFullSha: remoteSha,
+      branch: String(st?.branch || ''),
+      targetRef: 'origin/main',
+      hasUpdate,
+      behindCount: Number(st?.behindCount) || 0,
+      commits: Array.isArray(st?.commits) ? st.commits : [],
+      isDirty: Boolean(st?.isDirty),
+      canAutoApply: Boolean(st?.canAutoApply),
+      skippedRef,
+      isSkipped,
+      lastCheckAt: Number(st?.lastCheckAt) || 0,
+      lastCheckOk: st?.lastCheckOk !== false,
+      lastError: String(st?.lastError || '')
+    },
+    extra
+  );
+}
+
+export function getCachedPluginUpdateState({ repoRoot = REPO_ROOT, stateFile = UPDATE_STATE_FILE, pkgReader = readRepoPkgVersion } = {}) {
+  const st = readUpdateStateFile(stateFile);
+  const isGitRepo = fs.existsSync(path.join(repoRoot, '.git'));
+  const currentVersion = pkgReader(repoRoot);
+  return buildUpdatePayloadFromState(Object.assign({}, st, { lastLocalVersion: currentVersion }), {
+    ok: true,
+    isGitRepo,
+    repoRoot
+  });
+}
+
+export function skipPluginUpdateVersion(ref, { stateFile = UPDATE_STATE_FILE } = {}) {
+  const cleanRef = typeof ref === 'string' ? ref.trim() : '';
+  const st = readUpdateStateFile(stateFile);
+  st.skippedRef = cleanRef;
+  writeUpdateStateFile(st, stateFile);
+  return { ok: true, skippedRef: cleanRef };
+}
+
+export async function checkPluginUpdates({ force = false, reason = 'manual' } = {}, opts = {}) {
+  const repoRoot = opts.repoRoot || REPO_ROOT;
+  const stateFile = opts.stateFile || UPDATE_STATE_FILE;
+  const gitRunner = opts.gitRunner || execUpdateGitAsync;
+  const pkgReader = opts.pkgReader || readRepoPkgVersion;
+  const nowFn = opts.now || (() => Date.now());
+  const useSingleton = !opts.repoRoot && !opts.stateFile && !opts.gitRunner;
+
+  if (useSingleton && updateCheckInFlight) return updateCheckInFlight;
+
+  const run = async () => {
+    const now = nowFn();
+    const prev = readUpdateStateFile(stateFile);
+    const currentVersion = pkgReader(repoRoot);
+    const isGitRepo = fs.existsSync(path.join(repoRoot, '.git'));
+
+    if (!isGitRepo) {
+      return buildUpdatePayloadFromState(
+        Object.assign({}, prev, { lastLocalVersion: currentVersion, lastCheckAt: now, lastCheckOk: false, lastError: 'not_git_checkout' }),
+        { ok: false, error: 'not_git_checkout', isGitRepo: false, repoRoot }
+      );
+    }
+
+    const lastAt = Number(prev.lastCheckAt) || 0;
+    if (!force) {
+      if (reason === 'periodic' && lastAt > 0 && now - lastAt < UPDATE_CHECK_INTERVAL_MS && prev.lastRemoteFullSha) {
+        return buildUpdatePayloadFromState(Object.assign({}, prev, { lastLocalVersion: currentVersion }), {
+          ok: true,
+          cached: true,
+          isGitRepo: true,
+          repoRoot
+        });
+      }
+      if (reason === 'startup' && prev.lastCheckOk === true && lastAt > 0 && now - lastAt < UPDATE_STARTUP_DEDUPE_MS && prev.lastRemoteFullSha) {
+        return buildUpdatePayloadFromState(Object.assign({}, prev, { lastLocalVersion: currentVersion }), {
+          ok: true,
+          cached: true,
+          isGitRepo: true,
+          repoRoot
+        });
+      }
+    }
+
+    const [branchRes, localFullRes, localShortRes, dirtyRes] = await Promise.all([
+      gitRunner(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoRoot, timeout: 4000 }),
+      gitRunner(['rev-parse', 'HEAD'], { cwd: repoRoot, timeout: 4000 }),
+      gitRunner(['rev-parse', '--short', 'HEAD'], { cwd: repoRoot, timeout: 4000 }),
+      gitRunner(['status', '--porcelain'], { cwd: repoRoot, timeout: 4000 })
+    ]);
+    const branch = branchRes.ok ? branchRes.stdout.trim() : '';
+    const localFullSha = localFullRes.ok ? localFullRes.stdout.trim() : '';
+    const localSha = localShortRes.ok ? localShortRes.stdout.trim() : '';
+    const isDirty = dirtyRes.ok ? dirtyRes.stdout.trim().length > 0 : false;
+
+    const fetchRes = await gitRunner(['fetch', 'origin', 'main', '--quiet'], { cwd: repoRoot, timeout: 18000 });
+    if (!fetchRes.ok) {
+      const errMsg = fetchRes.error || 'fetch_failed';
+      const nextErr = Object.assign({}, prev, {
+        lastLocalVersion: currentVersion,
+        lastLocalSha: localSha,
+        lastLocalFullSha: localFullSha,
+        branch,
+        isDirty,
+        lastCheckAt: now,
+        lastCheckOk: false,
+        lastError: errMsg
+      });
+      writeUpdateStateFile(nextErr, stateFile);
+      return buildUpdatePayloadFromState(nextErr, {
+        ok: false,
+        error: errMsg,
+        isGitRepo: true,
+        repoRoot
+      });
+    }
+
+    const [remoteFullRes, remoteShortRes, behindRes, logRes, remotePkgRes] = await Promise.all([
+      gitRunner(['rev-parse', 'origin/main'], { cwd: repoRoot, timeout: 4000 }),
+      gitRunner(['rev-parse', '--short', 'origin/main'], { cwd: repoRoot, timeout: 4000 }),
+      gitRunner(['rev-list', '--count', 'HEAD..origin/main'], { cwd: repoRoot, timeout: 4000 }),
+      gitRunner(['log', '--format=%h%x09%s', '-n', '10', 'HEAD..origin/main'], { cwd: repoRoot, timeout: 4000 }),
+      gitRunner(['show', 'origin/main:package.json'], { cwd: repoRoot, timeout: 4000 })
+    ]);
+
+    if (!remoteFullRes.ok) {
+      const errMsg = remoteFullRes.error || 'resolve_origin_main_failed';
+      const nextErr = Object.assign({}, prev, {
+        lastLocalVersion: currentVersion,
+        branch,
+        lastCheckAt: now,
+        lastCheckOk: false,
+        lastError: errMsg
+      });
+      writeUpdateStateFile(nextErr, stateFile);
+      return buildUpdatePayloadFromState(nextErr, { ok: false, error: errMsg, isGitRepo: true, repoRoot });
+    }
+
+    const remoteFullSha = remoteFullRes.stdout.trim();
+    const remoteSha = remoteShortRes.ok ? remoteShortRes.stdout.trim() : remoteFullSha.slice(0, 7);
+    const behindCount = behindRes.ok ? Math.max(0, parseInt(behindRes.stdout.trim() || '0', 10) || 0) : 0;
+    const commits = logRes.ok ? parseCommitLogLines(logRes.stdout) : [];
+    let remoteVersion = currentVersion;
+    if (remotePkgRes.ok && remotePkgRes.stdout) {
+      try {
+        const parsedPkg = JSON.parse(remotePkgRes.stdout);
+        if (typeof parsedPkg?.version === 'string' && parsedPkg.version.trim()) {
+          remoteVersion = parsedPkg.version.trim();
+        }
+      } catch {}
+    }
+
+    let canFastForward = false;
+    if (branch && branch !== 'HEAD') {
+      const ancRes = await gitRunner(['merge-base', '--is-ancestor', 'HEAD', 'origin/main'], { cwd: repoRoot, timeout: 4000 });
+      canFastForward = Boolean(ancRes.ok);
+    }
+
+    const nextState = Object.assign({}, prev, {
+      lastLocalVersion: currentVersion,
+      lastLocalSha: localSha,
+      lastLocalFullSha: localFullSha,
+      lastRemoteVersion: remoteVersion,
+      lastRemoteSha: remoteSha,
+      lastRemoteFullSha: remoteFullSha,
+      branch,
+      behindCount,
+      commits,
+      isDirty,
+      canAutoApply: !isDirty && canFastForward,
+      lastCheckAt: now,
+      lastCheckOk: true,
+      lastError: ''
+    });
+    writeUpdateStateFile(nextState, stateFile);
+    return buildUpdatePayloadFromState(nextState, { ok: true, isGitRepo: true, repoRoot });
+  };
+
+  if (!useSingleton) return run();
+  updateCheckInFlight = run().finally(() => {
+    updateCheckInFlight = null;
+  });
+  return updateCheckInFlight;
+}
+
+function validatePulledRepoFiles(repoRoot) {
+  const required = [
+    path.join('package.json'),
+    path.join('install.mjs'),
+    path.join('core', 'daemon.mjs'),
+    path.join('core', 'runtime.js'),
+    path.join('core', 'base.css'),
+    path.join('user', 'custom.js'),
+    path.join('user', 'custom.css'),
+    path.join('rules', 'claude-execution-sync.md')
+  ];
+  for (const rel of required) {
+    if (!fs.existsSync(path.join(repoRoot, rel))) return false;
+  }
+  try {
+    JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+export async function applyPluginUpdate(opts = {}) {
+  const repoRoot = opts.repoRoot || REPO_ROOT;
+  const stateFile = opts.stateFile || UPDATE_STATE_FILE;
+  const gitRunner = opts.gitRunner || execUpdateGitAsync;
+  const pkgReader = opts.pkgReader || readRepoPkgVersion;
+  const runSyncUpgrade = opts.runSyncUpgrade !== false;
+  const useSingleton = !opts.repoRoot && !opts.stateFile && !opts.gitRunner;
+
+  if (useSingleton && updateApplyInFlight) return updateApplyInFlight;
+
+  const run = async () => {
+    if (!fs.existsSync(path.join(repoRoot, '.git'))) {
+      return { ok: false, error: 'not_git_checkout' };
+    }
+    const previousVersion = pkgReader(repoRoot);
+    const [branchRes, beforeFullRes, beforeShortRes, dirtyRes] = await Promise.all([
+      gitRunner(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoRoot, timeout: 4000 }),
+      gitRunner(['rev-parse', 'HEAD'], { cwd: repoRoot, timeout: 4000 }),
+      gitRunner(['rev-parse', '--short', 'HEAD'], { cwd: repoRoot, timeout: 4000 }),
+      gitRunner(['status', '--porcelain'], { cwd: repoRoot, timeout: 4000 })
+    ]);
+    const branch = branchRes.ok ? branchRes.stdout.trim() : '';
+    const beforeFullSha = beforeFullRes.ok ? beforeFullRes.stdout.trim() : '';
+    const previousSha = beforeShortRes.ok ? beforeShortRes.stdout.trim() : '';
+    if (dirtyRes.ok && dirtyRes.stdout.trim().length > 0) {
+      return { ok: false, error: 'dirty_worktree', branch, previousVersion, previousSha };
+    }
+
+    const fetchRes = await gitRunner(['fetch', 'origin', 'main', '--quiet'], { cwd: repoRoot, timeout: 20000 });
+    if (!fetchRes.ok) {
+      return { ok: false, error: fetchRes.error || 'fetch_failed', previousVersion, previousSha };
+    }
+
+    const ancRes =
+      branch && branch !== 'HEAD'
+        ? await gitRunner(['merge-base', '--is-ancestor', 'HEAD', 'origin/main'], { cwd: repoRoot, timeout: 4000 })
+        : { ok: false };
+    if (!ancRes.ok) {
+      return { ok: false, error: `non_main_branch:${branch || 'detached'}`, branch, previousVersion, previousSha };
+    }
+
+    const mergeRes = await gitRunner(['merge', '--ff-only', 'origin/main', '--quiet'], { cwd: repoRoot, timeout: 20000 });
+    if (!mergeRes.ok) {
+      return { ok: false, error: mergeRes.error || 'fast_forward_failed', previousVersion, previousSha };
+    }
+
+    if (!validatePulledRepoFiles(repoRoot)) {
+      if (beforeFullSha) {
+        await gitRunner(['reset', '--hard', beforeFullSha], { cwd: repoRoot, timeout: 10000 });
+      }
+      return { ok: false, error: 'validation_failed_rolled_back', previousVersion, previousSha };
+    }
+
+    const [afterFullRes, afterShortRes] = await Promise.all([
+      gitRunner(['rev-parse', 'HEAD'], { cwd: repoRoot, timeout: 4000 }),
+      gitRunner(['rev-parse', '--short', 'HEAD'], { cwd: repoRoot, timeout: 4000 })
+    ]);
+    const newFullSha = afterFullRes.ok ? afterFullRes.stdout.trim() : '';
+    const newSha = afterShortRes.ok ? afterShortRes.stdout.trim() : '';
+    const newVersion = pkgReader(repoRoot);
+    const updated = Boolean(beforeFullSha && newFullSha && beforeFullSha !== newFullSha);
+
+    const prevState = readUpdateStateFile(stateFile);
+    const nextState = Object.assign({}, prevState, {
+      lastLocalVersion: newVersion,
+      lastLocalSha: newSha,
+      lastLocalFullSha: newFullSha,
+      lastRemoteVersion: newVersion,
+      lastRemoteSha: newSha,
+      lastRemoteFullSha: newFullSha,
+      branch,
+      behindCount: 0,
+      commits: [],
+      isDirty: false,
+      canAutoApply: branch === 'main',
+      skippedRef: '',
+      lastCheckAt: Date.now(),
+      lastCheckOk: true,
+      lastError: ''
+    });
+    writeUpdateStateFile(nextState, stateFile);
+
+    if (runSyncUpgrade) {
+      /* Defer install.mjs sync-upgrade slightly so RPC response reaches the client cleanly before daemon restart */
+      const t = setTimeout(() => {
+        try {
+          const child = spawn(
+            process.execPath,
+            [path.join(repoRoot, 'install.mjs'), 'sync-upgrade', '--after-pull'],
+            { cwd: repoRoot, detached: true, stdio: 'ignore', windowsHide: true }
+          );
+          child.on('error', () => {});
+          child.unref();
+        } catch {}
+      }, 280);
+      if (typeof t.unref === 'function') t.unref();
+    }
+
+    return {
+      ok: true,
+      updated,
+      previousVersion,
+      newVersion,
+      previousSha,
+      newSha,
+      reloadScheduled: runSyncUpgrade
+    };
+  };
+
+  if (!useSingleton) return run();
+  updateApplyInFlight = run().finally(() => {
+    updateApplyInFlight = null;
+  });
+  return updateApplyInFlight;
+}
+
 function formatYamlScalar(raw, alwaysQuote = false) {
   const s = String(raw ?? '').replace(/\r?\n/g, ' ').trim();
   if (
@@ -4480,6 +4877,24 @@ export async function handleProjectRpcRequest(rawPayload, callerEntry = null, rp
       if (op === 'readContent') return { reqId, result: readConversationFileContent(v.abs) };
       if (op === 'reveal') return { reqId, result: await revealLocalPath(v.abs, { openFolderContents: false, fallbackToParent: Boolean(payload?.fallbackToParent) }) };
       return { reqId, result: { ok: false, error: `unknown_file_op:${op}` } };
+    }
+    if (action === 'getPluginUpdateState') {
+      return { reqId, result: getCachedPluginUpdateState() };
+    }
+    if (action === 'checkPluginUpdates') {
+      return {
+        reqId,
+        result: await checkPluginUpdates({
+          force: Boolean(payload?.force),
+          reason: typeof payload?.reason === 'string' ? payload.reason : 'manual'
+        })
+      };
+    }
+    if (action === 'skipPluginUpdate') {
+      return { reqId, result: skipPluginUpdateVersion(payload?.ref) };
+    }
+    if (action === 'applyPluginUpdate') {
+      return { reqId, result: await applyPluginUpdate() };
     }
     return { reqId, result: { ok: false, error: `unknown_action:${action}` } };
   } catch (err) {

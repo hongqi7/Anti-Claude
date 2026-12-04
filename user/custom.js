@@ -8544,9 +8544,9 @@
    *       text nodes & title/placeholder/aria-label attributes with zero page reload.
    * ========================================================================== */
   const UX_I18N_BASE_EXCLUDE =
-    'code, pre, kbd, samp, textarea, input, style, script, noscript, [contenteditable="true"], [data-markdown-root], [data-testid="user-message-content"], .agy-user-bubble, [data-testid="skill-scope-item-pill"], bdi.context-scope-mention, .monaco-editor, .monaco-diff-editor, .xterm, [class*="onyx-key"], .prose, .markdown, [class*="chat-message"], [class*="group/file-title"], [data-testid="conversation-row-sidebar"] a[href^="/c/"], [data-testid="conversation-row-sidebar"] span.truncate, [data-testid="conversation-navigator-turn"], .msg-body, #raw, #swarm-title, #ag-live-metrics-pill, #ag-live-metrics-tooltip, [data-ag-i18n-ignore="1"], #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop, #ag-claude-quota-popover, #ag-claude-ux-settings-nav, #ag-claude-ux-settings-panel, #ag-claude-recent-section, #ag-claude-projects-drawer, #ag-recent-row-menu, #ag-project-action-menu, #ag-file-action-menu, #ag-file-openwith-sub, .ag-turn-files-card, [data-testid="model-selector-trigger"], [data-testid="permissions-selector-trigger"]';
+    'code, pre, kbd, samp, textarea, input, style, script, noscript, [contenteditable="true"], [data-markdown-root], [data-testid="user-message-content"], .agy-user-bubble, [data-testid="skill-scope-item-pill"], bdi.context-scope-mention, .monaco-editor, .monaco-diff-editor, .xterm, [class*="onyx-key"], .prose, .markdown, [class*="chat-message"], [class*="group/file-title"], [data-testid="conversation-row-sidebar"] a[href^="/c/"], [data-testid="conversation-row-sidebar"] span.truncate, [data-testid="conversation-navigator-turn"], .msg-body, #raw, #swarm-title, #ag-live-metrics-pill, #ag-live-metrics-tooltip, [data-ag-i18n-ignore="1"], #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop, #ag-claude-quota-popover, #ag-claude-ux-settings-nav, #ag-claude-ux-settings-panel, #ag-claude-update-modal, #ag-claude-recent-section, #ag-claude-projects-drawer, #ag-recent-row-menu, #ag-project-action-menu, #ag-file-action-menu, #ag-file-openwith-sub, .ag-turn-files-card, [data-testid="model-selector-trigger"], [data-testid="permissions-selector-trigger"]';
   const UX_I18N_ATTR_EXCLUDE =
-    'code, pre, kbd, samp, style, script, noscript, [data-markdown-root], [data-testid="user-message-content"], .agy-user-bubble, [data-testid="skill-scope-item-pill"], bdi.context-scope-mention, .monaco-editor, .monaco-diff-editor, .xterm, #ag-live-metrics-pill, #ag-live-metrics-tooltip, [data-ag-i18n-ignore="1"], #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop, #ag-claude-quota-popover, #ag-claude-ux-settings-nav, #ag-claude-ux-settings-panel, #ag-claude-recent-section, #ag-claude-projects-drawer, #ag-recent-row-menu, #ag-project-action-menu, #ag-file-action-menu, #ag-file-openwith-sub, .ag-turn-files-card, [data-testid="model-selector-trigger"], [data-testid="permissions-selector-trigger"]';
+    'code, pre, kbd, samp, style, script, noscript, [data-markdown-root], [data-testid="user-message-content"], .agy-user-bubble, [data-testid="skill-scope-item-pill"], bdi.context-scope-mention, .monaco-editor, .monaco-diff-editor, .xterm, #ag-live-metrics-pill, #ag-live-metrics-tooltip, [data-ag-i18n-ignore="1"], #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop, #ag-claude-quota-popover, #ag-claude-ux-settings-nav, #ag-claude-ux-settings-panel, #ag-claude-update-modal, #ag-claude-recent-section, #ag-claude-projects-drawer, #ag-recent-row-menu, #ag-project-action-menu, #ag-file-action-menu, #ag-file-openwith-sub, .ag-turn-files-card, [data-testid="model-selector-trigger"], [data-testid="permissions-selector-trigger"]';
   let uxI18nObserver = null;
   let uxI18nFlushTimer = 0;
   let uxI18nDirtyRoots = new Set();
@@ -10372,6 +10372,477 @@
   let settingsStatsUnlinkedOpen = false;
   let settingsStatsBtnWrap = null;
 
+  const PLUGIN_UPDATE_SESSION_KEY = 'ag-ac-update-session-checked';
+  const PLUGIN_UPDATE_REMIND_KEY = '__agAcUpdateRemindLaterRef';
+  const PLUGIN_UPDATE_INTERVAL_MS = 12 * 60 * 60 * 1000;
+  const PLUGIN_UPDATE_POLL_TICK_MS = 15 * 60 * 1000;
+  const SVG_UPDATE_ROCKET =
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2v7.2M5.1 5.1 8 2.2l2.9 2.9"/><path d="M2.6 10.6v1.6a1.4 1.4 0 0 0 1.4 1.4h8a1.4 1.4 0 0 0 1.4-1.4v-1.6"/></svg>';
+
+  let pluginUpdateState = null;
+  let pluginUpdateStateLoaded = false;
+  let pluginUpdateChecking = false;
+  let pluginUpdateApplying = false;
+  let pluginUpdateApplyErr = '';
+  let pluginUpdateModalEl = null;
+  let pluginUpdateModalEscBound = false;
+  let pluginUpdateStartupTimer = 0;
+  let pluginUpdateIntervalId = null;
+
+  function formatUpdateErrorText(err) {
+    const raw = String(err || '').trim();
+    if (!raw) return L('未知错误', 'Unknown error');
+    if (raw === 'not_git_checkout') {
+      return L('当前安装目录不是 Git 仓库，请通过安装脚本手动更新', 'Install directory is not a Git checkout');
+    }
+    if (raw === 'dirty_worktree') {
+      return L('本地仓库存在未提交修改，请先提交或暂存后再执行一键更新', 'Uncommitted local changes prevent fast-forward update');
+    }
+    if (raw.startsWith('non_main_branch:')) {
+      const br = raw.slice('non_main_branch:'.length) || 'HEAD';
+      return L(`当前位于分支 ${br} 且与官方 origin/main 有分叉，请先切换回 main 或手动合并`, `On branch ${br} (cannot fast-forward to origin/main)`);
+    }
+    if (raw === 'validation_failed_rolled_back') {
+      return L('拉取文件校验未通过，已自动回滚至更新前版本', 'Pulled update failed validation and was rolled back');
+    }
+    if (raw === 'daemon_unavailable') {
+      return L('本地守护进程未连接，无法检查更新', 'Local daemon unavailable');
+    }
+    return raw;
+  }
+
+  function formatPluginUpdateCheckedTime(ts) {
+    const n = Number(ts) || 0;
+    if (!n) return L('尚未检查', 'Never checked');
+    const diff = Math.max(0, Date.now() - n);
+    if (diff < 60000) return L('刚刚', 'Just now');
+    if (diff < 3600000) return L(`${Math.floor(diff / 60000)} 分钟前`, `${Math.floor(diff / 60000)}m ago`);
+    try {
+      const d = new Date(n);
+      const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      const today = new Date();
+      if (d.toDateString() === today.toDateString()) return hm;
+      return `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+    } catch {
+      return '';
+    }
+  }
+
+  function getPluginLocalVersionStr() {
+    if (pluginUpdateState && pluginUpdateState.currentVersion) return String(pluginUpdateState.currentVersion);
+    const v = typeof ctx !== 'undefined' && ctx && ctx.version ? String(ctx.version) : '';
+    return v.replace(/^anti-claude-/i, '').trim() || '3.1.16';
+  }
+
+  function closePluginUpdateModal() {
+    if (pluginUpdateModalEscBound) {
+      document.removeEventListener('keydown', onPluginUpdateModalKeyDown, true);
+      pluginUpdateModalEscBound = false;
+    }
+    if (pluginUpdateModalEl) {
+      pluginUpdateModalEl.remove();
+      pluginUpdateModalEl = null;
+    }
+    pluginUpdateApplyErr = '';
+  }
+
+  function dismissPluginUpdateModalForSession(st) {
+    const info = st || pluginUpdateState;
+    if (info) {
+      try {
+        window[PLUGIN_UPDATE_REMIND_KEY] = info.remoteFullSha || info.remoteVersion || 'later';
+      } catch {}
+    }
+    closePluginUpdateModal();
+  }
+
+  function onPluginUpdateModalKeyDown(e) {
+    if (disposed || !e || e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
+    if (!pluginUpdateModalEl || !pluginUpdateModalEl.isConnected) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!pluginUpdateApplying) dismissPluginUpdateModalForSession();
+  }
+
+  function renderPluginUpdateModal(info) {
+    const st = info || pluginUpdateState;
+    if (!st || disposed) return;
+    if (!pluginUpdateModalEl || !pluginUpdateModalEl.isConnected) {
+      pluginUpdateModalEl = document.createElement('div');
+      pluginUpdateModalEl.id = 'ag-claude-update-modal';
+      pluginUpdateModalEl.setAttribute('data-ag-i18n-ignore', '1');
+      pluginUpdateModalEl.addEventListener('click', (ev) => {
+        if (ev.target === pluginUpdateModalEl && !pluginUpdateApplying) dismissPluginUpdateModalForSession();
+      });
+      document.body.appendChild(pluginUpdateModalEl);
+    }
+    if (!pluginUpdateModalEscBound) {
+      pluginUpdateModalEscBound = true;
+      document.addEventListener('keydown', onPluginUpdateModalKeyDown, true);
+    }
+
+    const curVer = `v${st.currentVersion || getPluginLocalVersionStr()}${st.localSha ? ` (${st.localSha})` : ''}`;
+    const nextVer = `v${st.remoteVersion || st.currentVersion || getPluginLocalVersionStr()}${st.remoteSha ? ` (${st.remoteSha})` : ''}`;
+    const commits = Array.isArray(st.commits) ? st.commits : [];
+    const commitsHtml = commits.length
+      ? commits
+          .map(
+            (c) =>
+              `<div class="ag-upd-commit-row"><code class="ag-upd-sha">${escapeHtml(c.sha || '')}</code><span class="ag-upd-subj">${escapeHtml(
+                c.subject || ''
+              )}</span></div>`
+          )
+          .join('')
+      : `<div class="ag-upd-commit-empty">${escapeHtml(L('包含来自上游 origin/main 的最新改进与修复。', 'Includes latest updates from upstream origin/main.'))}</div>`;
+
+    let warnMsg = '';
+    if (st.isDirty) {
+      warnMsg = L('检测到本地仓库有未提交更改，一键更新前请先提交或暂存。', 'Local repo has uncommitted changes. Commit or stash before updating.');
+    } else if (st.branch && st.branch !== 'main' && !st.canAutoApply) {
+      warnMsg = L(
+        `当前处于分支 ${st.branch} 且与 origin/main 存在分叉，无法直接快进覆盖；请切换到 main 或手动合并。`,
+        `Current branch ${st.branch} cannot fast-forward to origin/main.`
+      );
+    }
+    const errMsg = pluginUpdateApplyErr || warnMsg;
+    const statusLine = pluginUpdateApplying
+      ? `<div class="ag-upd-status">${escapeHtml(L('正在拉取 origin/main 更新并执行热重载，请稍候…', 'Pulling origin/main and hot-reloading…'))}</div>`
+      : errMsg
+        ? `<div class="ag-pm-error" style="margin-top:10px">${escapeHtml(errMsg)}</div>`
+        : '';
+
+    const canClickUpdate = !pluginUpdateApplying && st.canAutoApply !== false && !st.isDirty;
+
+    pluginUpdateModalEl.innerHTML = `
+      <div class="ag-pm-dialog" role="dialog" aria-modal="true" aria-label="${escapeHtml(L('发现 Anti-Claude 新版本', 'Anti-Claude Update Available'))}">
+        <div class="ag-pm-hdr">
+          <div class="ag-pm-title-wrap">
+            <span class="ag-pm-icon">${SVG_UPDATE_ROCKET}</span>
+            <h2 class="ag-pm-title">${escapeHtml(L('发现 Anti-Claude 新版本', 'Anti-Claude Update Available'))}</h2>
+          </div>
+          <button type="button" class="ag-pm-close" data-ag-upd-close="1" aria-label="${escapeHtml(L('关闭', 'Close'))}" ${
+            pluginUpdateApplying ? 'disabled' : ''
+          }>×</button>
+        </div>
+        <div class="ag-upd-ver-row">
+          <span class="ag-upd-ver-pill">${escapeHtml(L('当前', 'Current'))}: ${escapeHtml(curVer)}</span>
+          <span class="ag-upd-arrow">→</span>
+          <span class="ag-upd-ver-pill ag-upd-ver-new">${escapeHtml(L('最新', 'Latest'))}: ${escapeHtml(nextVer)}</span>
+          ${
+            st.behindCount > 0
+              ? `<span class="ag-upd-behind">${escapeHtml(L(`领先 ${st.behindCount} 个提交`, `${st.behindCount} commit(s) ahead`))}</span>`
+              : ''
+          }
+        </div>
+        <div class="ag-upd-commits-label">${escapeHtml(L('更新内容（origin/main）', 'Recent Changes (origin/main)'))}</div>
+        <div class="ag-upd-commits">${commitsHtml}</div>
+        ${statusLine}
+        <div class="ag-pm-footer ag-pm-footer-split">
+          ${
+            st.isSkipped
+              ? `<button type="button" class="ag-pm-reveal-link" data-ag-upd-unskip="1" ${pluginUpdateApplying ? 'disabled' : ''}>${escapeHtml(
+                  L('恢复此版本提醒', 'Resume reminders')
+                )}</button>`
+              : `<button type="button" class="ag-pm-reveal-link" data-ag-upd-skip="1" ${pluginUpdateApplying ? 'disabled' : ''}>${escapeHtml(
+                  L('忽略此版本', 'Skip this version')
+                )}</button>`
+          }
+          <div class="ag-pm-footer-actions">
+            <button type="button" class="ag-pm-secondary-btn" data-ag-upd-later="1" ${pluginUpdateApplying ? 'disabled' : ''}>${escapeHtml(
+              L('稍后提醒', 'Remind later')
+            )}</button>
+            <button type="button" class="ag-pm-primary-btn" data-ag-upd-apply="1" ${canClickUpdate ? '' : 'disabled'}>${escapeHtml(
+              pluginUpdateApplying ? L('更新中…', 'Updating…') : L('立即更新', 'Update now')
+            )}</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    pluginUpdateModalEl.querySelectorAll('[data-ag-upd-close]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!pluginUpdateApplying) dismissPluginUpdateModalForSession(st);
+      });
+    });
+    const laterBtn = pluginUpdateModalEl.querySelector('[data-ag-upd-later]');
+    if (laterBtn) {
+      laterBtn.addEventListener('click', () => {
+        if (!pluginUpdateApplying) dismissPluginUpdateModalForSession(st);
+      });
+    }
+    const skipBtn = pluginUpdateModalEl.querySelector('[data-ag-upd-skip]');
+    if (skipBtn) {
+      skipBtn.addEventListener('click', async () => {
+        if (pluginUpdateApplying) return;
+        const ref = st.remoteFullSha || st.remoteVersion || '';
+        if (typeof window.__agProjectCall === 'function' && ref) {
+          await window.__agProjectCall('skipPluginUpdate', { ref }, 4000).catch(() => null);
+        }
+        if (pluginUpdateState) {
+          pluginUpdateState = Object.assign({}, pluginUpdateState, { skippedRef: ref, isSkipped: true });
+        }
+        closePluginUpdateModal();
+        refreshSettingsUpdateSection();
+        showProjectsFloatingNotice(L('已忽略该版本更新提醒，仍可在设置页随时检查', 'Version skipped (still accessible in Settings)'), 2400);
+      });
+    }
+    const unskipBtn = pluginUpdateModalEl.querySelector('[data-ag-upd-unskip]');
+    if (unskipBtn) {
+      unskipBtn.addEventListener('click', async () => {
+        if (pluginUpdateApplying) return;
+        if (typeof window.__agProjectCall === 'function') {
+          await window.__agProjectCall('skipPluginUpdate', { ref: '' }, 4000).catch(() => null);
+        }
+        if (pluginUpdateState) {
+          pluginUpdateState = Object.assign({}, pluginUpdateState, { skippedRef: '', isSkipped: false });
+        }
+        try {
+          if (window[PLUGIN_UPDATE_REMIND_KEY]) delete window[PLUGIN_UPDATE_REMIND_KEY];
+        } catch {}
+        renderPluginUpdateModal(pluginUpdateState);
+        refreshSettingsUpdateSection();
+        showProjectsFloatingNotice(L('已恢复此版本的更新提醒', 'Update reminders resumed'), 2000);
+      });
+    }
+    const applyBtn = pluginUpdateModalEl.querySelector('[data-ag-upd-apply]');
+    if (applyBtn) {
+      applyBtn.addEventListener('click', () => applyPluginUpdateNow());
+    }
+  }
+
+  function openPluginUpdateModal(info) {
+    if (disposed) return;
+    if (info && typeof info === 'object') pluginUpdateState = info;
+    pluginUpdateApplyErr = '';
+    renderPluginUpdateModal(pluginUpdateState);
+  }
+
+  async function applyPluginUpdateNow() {
+    if (disposed || pluginUpdateApplying || typeof window.__agProjectCall !== 'function') return;
+    pluginUpdateApplying = true;
+    pluginUpdateApplyErr = '';
+    if (pluginUpdateModalEl) renderPluginUpdateModal(pluginUpdateState);
+    refreshSettingsUpdateSection();
+    try {
+      const res = await window.__agProjectCall('applyPluginUpdate', {}, 35000);
+      if (disposed) return;
+      pluginUpdateApplying = false;
+      if (res && res.ok) {
+        pluginUpdateState = Object.assign({}, pluginUpdateState || {}, {
+          currentVersion: res.newVersion || pluginUpdateState?.remoteVersion || getPluginLocalVersionStr(),
+          remoteVersion: res.newVersion || pluginUpdateState?.remoteVersion || '',
+          localSha: res.newSha || pluginUpdateState?.remoteSha || '',
+          remoteSha: res.newSha || pluginUpdateState?.remoteSha || '',
+          hasUpdate: false,
+          behindCount: 0,
+          commits: [],
+          isSkipped: false,
+          skippedRef: '',
+          lastCheckAt: Date.now(),
+          lastCheckOk: true,
+          lastError: ''
+        });
+        closePluginUpdateModal();
+        refreshSettingsUpdateSection();
+        showProjectsFloatingNotice(L('更新拉取成功，正在同步热重载插件…', 'Update pulled! Syncing and hot-reloading Anti-Claude…'), 3200);
+        return;
+      }
+      pluginUpdateApplyErr = formatUpdateErrorText(res?.error || 'update_failed');
+      if (pluginUpdateModalEl) renderPluginUpdateModal(pluginUpdateState);
+      else showProjectsFloatingNotice(pluginUpdateApplyErr, 2800);
+      refreshSettingsUpdateSection();
+    } catch (err) {
+      if (disposed) return;
+      pluginUpdateApplying = false;
+      pluginUpdateApplyErr = formatUpdateErrorText(err?.message || err);
+      if (pluginUpdateModalEl) renderPluginUpdateModal(pluginUpdateState);
+      else showProjectsFloatingNotice(pluginUpdateApplyErr, 2800);
+      refreshSettingsUpdateSection();
+    }
+  }
+
+  async function triggerPluginUpdateCheck({ force = false, reason = 'manual', openModalOnUpdate = true } = {}) {
+    if (disposed) return { ok: false, error: 'disposed' };
+    if (typeof window.__agProjectCall !== 'function') {
+      if (force) showProjectsFloatingNotice(L('本地守护进程未连接，无法检查更新', 'Local daemon unavailable'), 2200);
+      return { ok: false, error: 'daemon_unavailable' };
+    }
+    if (pluginUpdateChecking && !force) return pluginUpdateState;
+    pluginUpdateChecking = true;
+    refreshSettingsUpdateSection();
+    try {
+      const res = await window.__agProjectCall('checkPluginUpdates', { force, reason }, 25000);
+      if (disposed) return res;
+      pluginUpdateChecking = false;
+      if (res && typeof res === 'object') {
+        pluginUpdateState = res;
+        pluginUpdateStateLoaded = true;
+      }
+      refreshSettingsUpdateSection();
+      if (res && res.ok && res.hasUpdate && openModalOnUpdate) {
+        const refKey = res.remoteFullSha || res.remoteVersion || '';
+        const reminded = Boolean(refKey && window[PLUGIN_UPDATE_REMIND_KEY] === refKey);
+        if (force || (!res.isSkipped && !reminded)) {
+          openPluginUpdateModal(res);
+        }
+      } else if (force && res && res.ok && !res.hasUpdate) {
+        showProjectsFloatingNotice(L('当前已是最新版本', 'Anti-Claude is up to date'), 2200);
+      } else if (force && (!res || !res.ok)) {
+        showProjectsFloatingNotice(`${L('检查更新失败：', 'Update check failed: ')}${formatUpdateErrorText(res?.error)}`, 2800);
+      }
+      return res;
+    } catch (err) {
+      if (disposed) return { ok: false, error: 'disposed' };
+      pluginUpdateChecking = false;
+      refreshSettingsUpdateSection();
+      if (force) showProjectsFloatingNotice(`${L('检查更新失败：', 'Update check failed: ')}${formatUpdateErrorText(err?.message || err)}`, 2600);
+      return { ok: false, error: String(err?.message || err) };
+    }
+  }
+
+  function loadCachedPluginUpdateState() {
+    if (disposed || typeof window.__agProjectCall !== 'function') return;
+    window
+      .__agProjectCall('getPluginUpdateState', {}, 4000)
+      .then((res) => {
+        if (disposed || !res || typeof res !== 'object') return;
+        pluginUpdateState = res;
+        pluginUpdateStateLoaded = true;
+        refreshSettingsUpdateSection();
+      })
+      .catch(() => {});
+  }
+
+  function renderSettingsUpdateSectionHtml() {
+    const st = pluginUpdateState;
+    const ver = getPluginLocalVersionStr();
+    const shaPart = st?.localSha ? ` (${st.localSha})` : '';
+    let badgeHtml = '';
+    if (pluginUpdateApplying) {
+      badgeHtml = `<span class="ag-cux-upd-badge" data-tone="update">${escapeHtml(L('更新中…', 'Updating…'))}</span>`;
+    } else if (pluginUpdateChecking) {
+      badgeHtml = `<span class="ag-cux-upd-badge" data-tone="muted">${escapeHtml(L('检查中…', 'Checking…'))}</span>`;
+    } else if (st?.hasUpdate) {
+      const newVerLabel = st.remoteVersion && st.remoteVersion !== ver ? `v${st.remoteVersion}` : st.remoteSha || L('新版本', 'New');
+      badgeHtml = `<span class="ag-cux-upd-badge" data-tone="update">${escapeHtml(L(`发现更新 ${newVerLabel}`, `Update ${newVerLabel}`))}</span>`;
+    } else if (st && st.lastCheckAt > 0 && st.lastCheckOk === false) {
+      badgeHtml = `<span class="ag-cux-upd-badge" data-tone="err">${escapeHtml(L('检查失败', 'Check failed'))}</span>`;
+    } else if (st && st.lastCheckAt > 0 && st.lastCheckOk !== false) {
+      badgeHtml = `<span class="ag-cux-upd-badge" data-tone="ok">${escapeHtml(L('已是最新', 'Up to date'))}</span>`;
+    }
+
+    const lastStr = formatPluginUpdateCheckedTime(st?.lastCheckAt);
+    let descText = L(
+      `追踪上游 origin/main · 上次检查：${lastStr} · 每次启动 Antigravity 自动检查并每 12 小时周期检查一次`,
+      `Tracks upstream origin/main · Last check: ${lastStr} · Auto-checks on launch and every 12h`
+    );
+    if (st?.lastCheckOk === false && st.lastError) {
+      descText = `${L('最近检查失败：', 'Last check error: ')}${formatUpdateErrorText(st.lastError)} · ${L('上次尝试：', 'Attempted: ')}${lastStr}`;
+    } else if (st?.hasUpdate && st.isSkipped) {
+      descText = `${L('已忽略当前远端更新提醒，可随时点击右侧查看或更新', 'Skipped popup for latest commit; you can still review or update anytime')}`;
+    }
+
+    const busy = pluginUpdateChecking || pluginUpdateApplying;
+    const viewBtnHtml = st?.hasUpdate
+      ? `<button type="button" class="ag-cux-upd-btn ag-cux-upd-btn-primary" data-ag-cux-open-update="1" ${busy ? 'disabled' : ''}>${escapeHtml(
+          L('查看更新', 'View Update')
+        )}</button>`
+      : '';
+    const checkBtnLabel = pluginUpdateChecking
+      ? L('检查中…', 'Checking…')
+      : st?.hasUpdate
+        ? L('重新检查', 'Recheck')
+        : L('检查更新', 'Check for Updates');
+
+    return `
+      <h3 class="m-0">${escapeHtml(L('版本与更新', 'Updates & Version'))}</h3>
+      <div class="ag-cux-settings-group">
+        <div class="ag-cux-settings-row ag-cux-upd-row">
+          <div style="min-width:0;flex:1 1 auto">
+            <div class="ag-cux-settings-title ag-cux-upd-title-row">
+              <span>Anti-Claude v${escapeHtml(ver)}${escapeHtml(shaPart)}</span>
+              ${badgeHtml}
+            </div>
+            <div class="ag-cux-settings-desc">${escapeHtml(descText)}</div>
+          </div>
+          <div class="ag-cux-upd-actions">
+            ${viewBtnHtml}
+            <button type="button" class="ag-cux-upd-btn" data-ag-cux-check-update="1" ${busy ? 'disabled' : ''}>${escapeHtml(
+              checkBtnLabel
+            )}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindSettingsUpdateSectionEvents(sec) {
+    if (!sec) return;
+    const checkBtn = sec.querySelector('[data-ag-cux-check-update]');
+    if (checkBtn) {
+      checkBtn.addEventListener('click', () => {
+        triggerPluginUpdateCheck({ force: true, reason: 'manual', openModalOnUpdate: true });
+      });
+    }
+    const openBtn = sec.querySelector('[data-ag-cux-open-update]');
+    if (openBtn) {
+      openBtn.addEventListener('click', () => {
+        openPluginUpdateModal(pluginUpdateState);
+      });
+    }
+  }
+
+  function refreshSettingsUpdateSection() {
+    if (!settingsPanelEl || !settingsPanelEl.isConnected) return;
+    const sec = settingsPanelEl.querySelector('[data-ag-cux-update-section="1"]');
+    if (!sec) return;
+    sec.innerHTML = renderSettingsUpdateSectionHtml();
+    bindSettingsUpdateSectionEvents(sec);
+  }
+
+  let pluginUpdateStartupRetryDone = false;
+  function initPluginUpdateWatchers() {
+    if (disposed || typeof window.__agProjectCall !== 'function') return;
+    if (!pluginUpdateStateLoaded) loadCachedPluginUpdateState();
+    let alreadyCheckedThisSession = false;
+    try {
+      if (typeof sessionStorage === 'object' && sessionStorage) {
+        alreadyCheckedThisSession = sessionStorage.getItem(PLUGIN_UPDATE_SESSION_KEY) === '1';
+      }
+    } catch {}
+    if (!alreadyCheckedThisSession && !pluginUpdateStartupTimer) {
+      const runStartupCheck = async () => {
+        pluginUpdateStartupTimer = 0;
+        if (disposed) return;
+        const res = await triggerPluginUpdateCheck({ force: false, reason: 'startup', openModalOnUpdate: true });
+        if (disposed) return;
+        if (res && (res.ok || res.error === 'not_git_checkout')) {
+          try {
+            if (typeof sessionStorage === 'object' && sessionStorage) {
+              sessionStorage.setItem(PLUGIN_UPDATE_SESSION_KEY, '1');
+            }
+          } catch {}
+        } else if (!pluginUpdateStartupRetryDone) {
+          pluginUpdateStartupRetryDone = true;
+          pluginUpdateStartupTimer = later(runStartupCheck, 60000);
+        }
+      };
+      pluginUpdateStartupTimer = later(runStartupCheck, 3500);
+    }
+    if (!pluginUpdateIntervalId) {
+      pluginUpdateIntervalId = setInterval(() => {
+        if (disposed || pluginUpdateChecking || pluginUpdateApplying) return;
+        const lastAt = Number(pluginUpdateState?.lastCheckAt) || 0;
+        if (Date.now() - lastAt >= PLUGIN_UPDATE_INTERVAL_MS) {
+          triggerPluginUpdateCheck({ force: false, reason: 'periodic', openModalOnUpdate: true });
+        }
+      }, PLUGIN_UPDATE_POLL_TICK_MS);
+      if (pluginUpdateIntervalId && typeof pluginUpdateIntervalId.unref === 'function') {
+        pluginUpdateIntervalId.unref();
+      }
+    }
+  }
+
   function renderSettingsPanelContent(panel) {
     if (!panel) return;
     const LP = (zh, en) => (SAVED_FEAT.i18n ? zh : en);
@@ -10499,6 +10970,9 @@
           </div>`
         ).join('')}
         </div>
+        <div style="display:flex;flex-direction:column;gap:8px" data-ag-cux-update-section="1">
+          ${renderSettingsUpdateSectionHtml()}
+        </div>
       </div>
     `;
     const masterSw = panel.querySelector('[data-ag-cux-master-switch="1"]');
@@ -10542,6 +11016,8 @@
         setLongPasteThresholdOverride(pasteRange.value);
       });
     }
+    bindSettingsUpdateSectionEvents(panel.querySelector('[data-ag-cux-update-section="1"]'));
+    if (!pluginUpdateStateLoaded) loadCachedPluginUpdateState();
   }
 
   function applyImmediateFeatureEffects(featKey, on) {
@@ -18491,7 +18967,7 @@
   }
 
   const OWN_SEL =
-    '.ag-collapse-ghost, .ag-orbit-dots, .ag-elapsed-timer, .ag-turn-proc-bar, .ag-turn-files-card, #ag-file-action-menu, #ag-file-openwith-sub, #ag-claude-ctx-ring, #ag-claude-quota-popover, #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop, .ag-claude-inline-editor, .ag-claude-folder-badges, #ag-claude-recent-section, #ag-recent-row-menu, #ag-file-context-menu, #ag-paste-attach-pill, #ag-project-action-menu, #ag-claude-ux-settings-nav, #ag-claude-ux-settings-panel, #ag-settings-stats-wrap, .ag-settings-subhdr-chev, #ag-claude-projects-nav-btn, #ag-claude-projects-drawer, #ag-claude-projects-view, #ag-claude-project-modal, .ag-code-fold-toggle, .ag-code-fold-bar, #ag-claude-ov-sections';
+    '.ag-collapse-ghost, .ag-orbit-dots, .ag-elapsed-timer, .ag-turn-proc-bar, .ag-turn-files-card, #ag-file-action-menu, #ag-file-openwith-sub, #ag-claude-ctx-ring, #ag-claude-quota-popover, #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop, .ag-claude-inline-editor, .ag-claude-folder-badges, #ag-claude-recent-section, #ag-recent-row-menu, #ag-file-context-menu, #ag-paste-attach-pill, #ag-project-action-menu, #ag-claude-ux-settings-nav, #ag-claude-ux-settings-panel, #ag-claude-update-modal, #ag-settings-stats-wrap, .ag-settings-subhdr-chev, #ag-claude-projects-nav-btn, #ag-claude-projects-drawer, #ag-claude-projects-view, #ag-claude-project-modal, .ag-code-fold-toggle, .ag-code-fold-bar, #ag-claude-ov-sections';
   const CLASS_WATCH_SEL =
     '[id="antigravity.agentSidePanelInputBox"], [data-testid="tool-group-collapsible"], [data-testid="worked-for-collapsible"], [data-testid="progress-updates-collapsible"], [data-testid="ephemeral-tool-status"]';
 
@@ -18597,6 +19073,7 @@
       attributeFilter: ['aria-expanded', 'class']
     });
     syncStepStream();
+    initPluginUpdateWatchers();
     return true;
   }
 
@@ -18662,6 +19139,17 @@
       clearInterval(compactPollTimerId);
       compactPollTimerId = null;
     }
+    if (pluginUpdateStartupTimer) {
+      cancelLater(pluginUpdateStartupTimer);
+      pluginUpdateStartupTimer = 0;
+    }
+    if (pluginUpdateIntervalId) {
+      clearInterval(pluginUpdateIntervalId);
+      pluginUpdateIntervalId = null;
+    }
+    pluginUpdateChecking = false;
+    pluginUpdateApplying = false;
+    closePluginUpdateModal();
     compactedMetaByCid.clear();
     compactedStaleSigByCid.clear();
     lastQuotaTierScanTs = 0;
@@ -18773,7 +19261,7 @@
     }
     document
       .querySelectorAll(
-        '.ag-collapse-ghost, .ag-orbit-dots, .ag-elapsed-timer, .ag-turn-files-card, #ag-file-action-menu, #ag-file-openwith-sub, #ag-claude-ctx-ring, #ag-claude-quota-popover, #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop'
+        '.ag-collapse-ghost, .ag-orbit-dots, .ag-elapsed-timer, .ag-turn-files-card, #ag-file-action-menu, #ag-file-openwith-sub, #ag-claude-update-modal, #ag-claude-ctx-ring, #ag-claude-quota-popover, #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop'
       )
       .forEach((el) => el.remove());
     document
