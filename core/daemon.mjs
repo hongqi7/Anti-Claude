@@ -112,6 +112,14 @@ function normalizeLongPasteThreshold(raw) {
   if (!Number.isFinite(n)) return null;
   return Math.min(LONG_PASTE_MAX_CHARS, Math.max(LONG_PASTE_MIN_CHARS, Math.round(n)));
 }
+const FILE_CARDS_FOLD_MIN = 1;
+const FILE_CARDS_FOLD_MAX = 15;
+function normalizeFileCardsFoldThreshold(raw) {
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  return Math.min(FILE_CARDS_FOLD_MAX, Math.max(FILE_CARDS_FOLD_MIN, Math.round(n)));
+}
 const INLINE_TEXT_EXTS = new Set([
   '.md', '.markdown', '.txt', '.json', '.yaml', '.yml', '.toml', '.csv', '.tsv', '.xml',
   '.html', '.htm', '.css', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py', '.go',
@@ -985,6 +993,7 @@ function sanitizeUiPrefs(raw) {
   const rawScale = String(raw.cjkFontScale ?? '').trim().replace(/%$/, '');
   const cjkFontScale = VALID_CJK_SCALES.has(rawScale) ? rawScale : null;
   const longPasteThreshold = normalizeLongPasteThreshold(raw.longPasteThreshold);
+  const fileCardsFoldThreshold = normalizeFileCardsFoldThreshold(raw.fileCardsFoldThreshold);
   const uiState = {};
   if (raw.uiState && typeof raw.uiState === 'object' && !Array.isArray(raw.uiState)) {
     if (typeof raw.uiState.recentCollapsed === 'boolean') {
@@ -995,7 +1004,7 @@ function sanitizeUiPrefs(raw) {
     }
   }
   const updatedAt = Number(raw.updatedAt) > 0 ? Math.floor(Number(raw.updatedAt)) : 0;
-  return { modules, patchModules, cjkFontScale, longPasteThreshold, uiState, updatedAt };
+  return { modules, patchModules, cjkFontScale, longPasteThreshold, fileCardsFoldThreshold, uiState, updatedAt };
 }
 
 function resolveEffectiveUserConfig(userConfigFile, rawCfg) {
@@ -1037,14 +1046,19 @@ function resolveEffectiveUserConfig(userConfigFile, rawCfg) {
   if (prefs.longPasteThreshold !== null && (!manualConfigNewer || baseObj.longPasteThreshold == null)) {
     out.longPasteThreshold = prefs.longPasteThreshold;
   }
+  if (prefs.fileCardsFoldThreshold !== null && (!manualConfigNewer || baseObj.fileCardsFoldThreshold == null)) {
+    out.fileCardsFoldThreshold = prefs.fileCardsFoldThreshold;
+  }
   return out;
 }
 
 export function saveUiPrefs(payload) {
   const cur = sanitizeUiPrefs(readJsonOrFallback(UI_PREFS_FILE, null)) || {
     modules: {},
+    patchModules: {},
     cjkFontScale: null,
     longPasteThreshold: null,
+    fileCardsFoldThreshold: null,
     uiState: {},
     updatedAt: 0
   };
@@ -1053,6 +1067,7 @@ export function saveUiPrefs(payload) {
     patchModules: {},
     cjkFontScale: null,
     longPasteThreshold: null,
+    fileCardsFoldThreshold: null,
     uiState: {},
     updatedAt: 0
   };
@@ -1065,12 +1080,15 @@ export function saveUiPrefs(payload) {
       modules: cur.modules,
       cjkFontScale: cur.cjkFontScale || null,
       longPasteThreshold: cur.longPasteThreshold ?? null,
+      fileCardsFoldThreshold: cur.fileCardsFoldThreshold ?? null,
       uiState: cur.uiState
     };
   }
   const updatedAt = Math.max(Date.now(), cur.updatedAt + 1, incoming.updatedAt);
   const nextLongPasteThreshold =
     incoming.longPasteThreshold !== null ? incoming.longPasteThreshold : cur.longPasteThreshold;
+  const nextFileCardsFoldThreshold =
+    incoming.fileCardsFoldThreshold !== null ? incoming.fileCardsFoldThreshold : cur.fileCardsFoldThreshold;
   const nextModules = hasPatch
     ? Object.assign({}, cur.modules, incoming.patchModules)
     : Object.assign({}, cur.modules, incoming.modules);
@@ -1082,6 +1100,7 @@ export function saveUiPrefs(payload) {
       ? { cjkFontScale: incoming.cjkFontScale || cur.cjkFontScale }
       : {}),
     ...(nextLongPasteThreshold !== null ? { longPasteThreshold: nextLongPasteThreshold } : {}),
+    ...(nextFileCardsFoldThreshold !== null ? { fileCardsFoldThreshold: nextFileCardsFoldThreshold } : {}),
     uiState: Object.assign({}, cur.uiState, incoming.uiState)
   };
   fs.mkdirSync(STATE_DIR, { recursive: true });
@@ -1092,6 +1111,7 @@ export function saveUiPrefs(payload) {
     modules: next.modules,
     cjkFontScale: next.cjkFontScale || null,
     longPasteThreshold: next.longPasteThreshold ?? null,
+    fileCardsFoldThreshold: next.fileCardsFoldThreshold ?? null,
     uiState: next.uiState
   };
 }

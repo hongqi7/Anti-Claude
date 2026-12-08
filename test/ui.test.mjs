@@ -24,7 +24,7 @@ const SRC = fs
     'window.__t = { scheduleSync, syncStepStream, dispose, parseAndSlimMetricsPayload, cacheTierForRate, detectCompactStatus, triggerConversationCompact }; })();'
   );
 
-function mount(html, { modules = {}, dict = null, config = null } = {}) {
+function mount(html, { modules = {}, dict = null, config = null, rpcHandler = null } = {}) {
   const dom = new JSDOM(`<!doctype html><body>${html}</body>`, {
     runScripts: 'outside-only',
     url: 'http://127.0.0.1/c/abcd-1234',
@@ -39,6 +39,9 @@ function mount(html, { modules = {}, dict = null, config = null } = {}) {
     return id;
   };
   window.cancelAnimationFrame = (id) => queue.delete(id);
+  if (typeof rpcHandler === 'function') {
+    window.__agProjectCall = (action, payload) => Promise.resolve(rpcHandler(action, payload));
+  }
   const cleanups = [];
   window.ctx = {
     ...(config ? { config } : {}),
@@ -3023,6 +3026,142 @@ test('fileCards: toggle button, scroll close, keyboard nav, thinking exclusion, 
   assert.equal(artEv.defaultPrevented, true, 'unified fileCards menu intercepts Fiber artifact cards');
   assert.ok(h.doc.getElementById('ag-file-action-menu'));
   kd('Escape');
+
+  h.cleanups.forEach((fn) => fn());
+  h.close();
+});
+
+test('fileCards: single-line compact rows, configurable fold threshold, expand/collapse toggle, and Settings slider sync', { skip }, async () => {
+  const html = `
+    <div data-split-root="true">
+      <div>
+        <div data-testid="settings-sidebar">
+          <div class="relative group/nav-item mx-2">
+            <button type="button" data-testid="settings-nav-item-General" class="bg-sidebar-secondary"><span>General</span></button>
+          </div>
+          <div class="relative group/nav-item mx-2">
+            <button type="button" data-testid="settings-nav-item-Appearance" class="hover:bg-sidebar-muted"><span>Appearance</span></button>
+          </div>
+        </div>
+      </div>
+      <div>
+        <div id="settings-right-host"><div id="native-general-pane">Native general content</div></div>
+      </div>
+    </div>
+    <section>
+      <div>
+        <div data-testid="agent-response">
+          <h6 class="sr-only">Agent responded</h6>
+          <div>
+            <div class="px-2 py-1">
+              <div data-markdown-root="" class="prose">
+                Files:
+                <a href="file:///tmp/demo/db/3xxl_job.sql">3xxl_job.sql</a>
+                <a href="file:///tmp/demo/impl/FlowUserAnalysisServiceImpl.java">FlowUserAnalysisServiceImpl.java</a>
+                <a href="file:///tmp/demo/mapper/OrderMapper.xml">OrderMapper.xml</a>
+                <a href="file:///tmp/demo/impl/FlowServiceImpl.java">FlowServiceImpl.java</a>
+                <a href="file:///tmp/demo/impl/FlowPageAnalysisServiceImpl.java">FlowPageAnalysisServiceImpl.java</a>
+                <a href="file:///tmp/demo/mapper/FlowUserAnalysisMapper.xml">FlowUserAnalysisMapper.xml</a>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="antigravity.agentSidePanelInputBox"></div>
+    </section>
+  `;
+  const rpcCalls = [];
+  const rpcHandler = (action, payload) => {
+    rpcCalls.push({ action, payload });
+    if (action === 'statPaths') {
+      const stats = {};
+      for (const p of payload.paths || []) {
+        stats[p] = { exists: true, isDir: false, isFile: true, size: 64 };
+      }
+      return { ok: true, platform: 'darwin', hasVsCode: true, stats };
+    }
+    return { ok: true };
+  };
+  const h = mount(html, { modules: { claudeUxFileCards: true, i18n: false }, rpcHandler });
+
+  h.window.__t.syncStepStream();
+  await h.microtasks();
+  await h.microtasks();
+  h.flushFrames();
+
+  const card = h.doc.querySelector('.ag-turn-files-card');
+  assert.ok(card, 'turn file cards container mounted');
+  assert.equal(card.querySelectorAll('.ag-tf-row').length, 4, 'default fold threshold 4 renders first 4 rows');
+  const firstMeta = card.querySelector('.ag-tf-row .ag-tf-meta');
+  assert.ok(firstMeta && firstMeta.querySelector('.ag-tf-name') && firstMeta.querySelector('.ag-tf-sub'), 'compact single-line meta preserves name & sub');
+
+  const foldBtn = card.querySelector('[data-ag-tf-fold-toggle="1"]');
+  assert.ok(foldBtn, 'fold toggle rendered when files > threshold');
+  assert.equal(foldBtn.getAttribute('aria-expanded'), 'false');
+  assert.match(foldBtn.textContent, /Show 2 more files/);
+
+  /* Click expand -> shows all 6 files */
+  foldBtn.click();
+  assert.equal(card.querySelectorAll('.ag-tf-row').length, 6, 'clicking expand reveals all 6 files');
+  const collapseBtn = card.querySelector('[data-ag-tf-fold-toggle="1"]');
+  assert.equal(collapseBtn.getAttribute('aria-expanded'), 'true');
+  assert.match(collapseBtn.textContent, /Collapse 2 files/);
+
+  /* Open action menu on 6th row, then collapse -> closes floating menu cleanly and returns to 4 rows */
+  card.querySelectorAll('.ag-tf-row')[5].querySelector('[data-ag-tf-more]').click();
+  assert.ok(h.doc.getElementById('ag-file-action-menu'));
+  collapseBtn.click();
+  assert.equal(card.querySelectorAll('.ag-tf-row').length, 4, 'clicking collapse restores first 4 rows');
+  assert.equal(h.doc.getElementById('ag-file-action-menu'), null, 'collapsing closes active file menu');
+
+  /* Open Settings -> adjust fileCardsFoldThreshold slider to 2 -> persists via saveUiPrefs & updates card live */
+  await new Promise((r) => setTimeout(r, 25));
+  h.flushFrames();
+  const navBtn = h.doc.querySelector('button[data-testid="settings-nav-item-ClaudeUX"]');
+  assert.ok(navBtn, 'UI Enhancements nav button mounted');
+  navBtn.click();
+  const panel = h.doc.getElementById('ag-claude-ux-settings-panel');
+  const fcRow = panel.querySelector('[data-ag-cux-filecards-threshold-row]');
+  assert.ok(fcRow && !fcRow.hidden, 'fileCards fold threshold subrow visible when fileCards enabled');
+  const fcRange = panel.querySelector('[data-ag-cux-filecards-range]');
+  assert.equal(fcRange.value, '4');
+  fcRange.value = '2';
+  fcRange.dispatchEvent(new h.window.Event('change', { bubbles: true }));
+
+  assert.equal(card.querySelectorAll('.ag-tf-row').length, 2, 'adjusting threshold to 2 updates live turn file card to 2 rows');
+  assert.match(card.querySelector('[data-ag-tf-fold-toggle="1"]').textContent, /Show 4 more files/);
+  const savedPrefs = rpcCalls.filter((c) => c.action === 'saveUiPrefs').pop();
+  assert.equal(savedPrefs?.payload?.fileCardsFoldThreshold, 2, 'saveUiPrefs persists fileCardsFoldThreshold');
+
+  /* Switch Chinese i18n ON -> fold button & slider badge localize cleanly */
+  panel.querySelector('[data-ag-cux-switch="i18n"]').click();
+  assert.match(card.querySelector('[data-ag-tf-fold-toggle="1"]').textContent, /展开其余 4 个文件/);
+  assert.equal(panel.querySelector('[data-ag-cux-filecards-val]').textContent.trim(), '2 个');
+
+  /* Hermetic check: daemon saveUiPrefs clamps & persists fileCardsFoldThreshold in isolated HOME */
+  const { execFileSync } = await import('node:child_process');
+  const { pathToFileURL } = await import('node:url');
+  const osMod = await import('node:os');
+  const tmpHome = fs.mkdtempSync(path.join(osMod.tmpdir(), 'ac-fc-prefs-'));
+  try {
+    const daemonUrl = pathToFileURL(path.join(REPO, 'core', 'daemon.mjs')).href;
+    const out = execFileSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `const { saveUiPrefs } = await import(${JSON.stringify(daemonUrl)});
+         const low = saveUiPrefs({ fileCardsFoldThreshold: 0 });
+         const high = saveUiPrefs({ fileCardsFoldThreshold: 99 });
+         const ok = saveUiPrefs({ fileCardsFoldThreshold: 6 });
+         console.log(JSON.stringify({ low: low.fileCardsFoldThreshold, high: high.fileCardsFoldThreshold, ok: ok.fileCardsFoldThreshold }));`
+      ],
+      { encoding: 'utf8', env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome } }
+    );
+    assert.deepEqual(JSON.parse(out.trim()), { low: 1, high: 15, ok: 6 });
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
 
   h.cleanups.forEach((fn) => fn());
   h.close();

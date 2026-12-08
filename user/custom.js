@@ -26,6 +26,10 @@
   const LONG_PASTE_STEP_CHARS = 500;
   const LONG_PASTE_MAX_BYTES = 1024 * 1024;
   const LONG_PASTE_MAX_ATTACHMENTS = 5;
+  const FILE_CARDS_FOLD_MIN = 1;
+  const FILE_CARDS_FOLD_MAX = 15;
+  const FILE_CARDS_FOLD_DEFAULT = 4;
+  const FILE_CARDS_FOLD_STEP = 1;
   function normalizeCjkScale(v) {
     const s = String(v == null ? '' : v).trim().replace(/%$/, '');
     return VALID_CJK_SCALES.includes(s) ? s : null;
@@ -35,6 +39,12 @@
     const n = Number(v);
     if (!Number.isFinite(n)) return null;
     return Math.min(LONG_PASTE_MAX_CHARS, Math.max(LONG_PASTE_MIN_CHARS, Math.round(n)));
+  }
+  function normalizeFileCardsFoldThreshold(v) {
+    if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+    const n = Number(v);
+    if (!Number.isFinite(n)) return null;
+    return Math.min(FILE_CARDS_FOLD_MAX, Math.max(FILE_CARDS_FOLD_MIN, Math.round(n)));
   }
   function loadLocalModuleOverrides() {
     try {
@@ -72,6 +82,10 @@
     normalizeLongPasteThreshold(localModOverrides.longPasteThreshold) ??
     normalizeLongPasteThreshold(CFG_ROOT.longPasteThreshold) ??
     LONG_PASTE_DEFAULT_CHARS;
+  let currentFileCardsFoldThreshold =
+    normalizeFileCardsFoldThreshold(localModOverrides.fileCardsFoldThreshold) ??
+    normalizeFileCardsFoldThreshold(CFG_ROOT.fileCardsFoldThreshold) ??
+    FILE_CARDS_FOLD_DEFAULT;
   function effectiveModBool(key, defaultVal = true) {
     if (Object.prototype.hasOwnProperty.call(localModOverrides, key)) {
       return Boolean(localModOverrides[key]);
@@ -1789,14 +1803,20 @@
       });
   }
 
+  const expandedTurnFileCards = new WeakSet();
+
   function clearTurnFileCard(turnEl) {
     if (!turnEl) return;
     delete turnEl._agTurnFileMap;
+    expandedTurnFileCards.delete(turnEl);
     turnEl.querySelectorAll('.ag-turn-files-card').forEach((el) => el.remove());
   }
 
   function clearAllTurnFileCards() {
-    document.querySelectorAll('[data-testid="agent-response"]').forEach((t) => delete t._agTurnFileMap);
+    document.querySelectorAll('[data-testid="agent-response"]').forEach((t) => {
+      delete t._agTurnFileMap;
+      expandedTurnFileCards.delete(t);
+    });
     document.querySelectorAll('.ag-turn-files-card').forEach((el) => el.remove());
   }
 
@@ -2185,9 +2205,16 @@
       return;
     }
 
-    const sig = rowsData
-      .map(({ it, st }) => `${it.key}|${it.edited ? 1 : 0}|${it.additions}|${it.deletions}|${st ? `${st.exists}:${st.isDir}` : '?'}`)
-      .join(';;') + `||${FEAT.i18n ? 'zh' : 'en'}`;
+    const threshold = currentFileCardsFoldThreshold;
+    const totalCount = rowsData.length;
+    const canFold = totalCount > threshold;
+    const isExpanded = !canFold || expandedTurnFileCards.has(turnEl);
+    const hiddenCount = canFold ? totalCount - threshold : 0;
+
+    const sig =
+      rowsData
+        .map(({ it, st }) => `${it.key}|${it.edited ? 1 : 0}|${it.additions}|${it.deletions}|${st ? `${st.exists}:${st.isDir}` : '?'}`)
+        .join(';;') + `||${FEAT.i18n ? 'zh' : 'en'}|th=${threshold}|exp=${isExpanded ? 1 : 0}`;
 
     let card = body.querySelector(':scope > .ag-turn-files-card');
     if (card && card.getAttribute('data-ag-tf-sig') === sig) return;
@@ -2196,6 +2223,20 @@
       card.className = 'ag-turn-files-card';
       card.setAttribute('data-ag-i18n-ignore', '1');
       card.addEventListener('click', (ev) => {
+        const foldBtn = ev.target && ev.target.closest && ev.target.closest('[data-ag-tf-fold-toggle]');
+        if (foldBtn) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const ownerTurn = card.closest('[data-testid="agent-response"]') || turnEl;
+          if (expandedTurnFileCards.has(ownerTurn)) {
+            closeTurnFileMenu();
+            expandedTurnFileCards.delete(ownerTurn);
+          } else {
+            expandedTurnFileCards.add(ownerTurn);
+          }
+          syncTurnFileCards(collectPanes());
+          return;
+        }
         const openBtn = ev.target && ev.target.closest && ev.target.closest('[data-ag-tf-open]');
         const moreBtn = ev.target && ev.target.closest && ev.target.closest('[data-ag-tf-more]');
         const row = ev.target && ev.target.closest && ev.target.closest('.ag-tf-row');
@@ -2232,7 +2273,8 @@
 
     card.setAttribute('data-ag-tf-sig', sig);
     card.innerHTML = '';
-    for (const { it, st } of rowsData) {
+    const visibleRows = isExpanded ? rowsData : rowsData.slice(0, threshold);
+    for (const { it, st } of visibleRows) {
       const isDir = Boolean(st?.isDir);
       const vis = classifyFileVisual(it.path, isDir);
       const parent = abbreviateParentDir(it.path);
@@ -2262,6 +2304,18 @@
         </div>
       `;
       card.appendChild(row);
+    }
+    if (canFold) {
+      const foldBtn = document.createElement('button');
+      foldBtn.type = 'button';
+      foldBtn.className = 'ag-tf-fold-btn';
+      foldBtn.setAttribute('data-ag-tf-fold-toggle', '1');
+      foldBtn.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+      const foldLabel = isExpanded
+        ? L(`收起其余 ${hiddenCount} 个文件`, `Collapse ${hiddenCount} file${hiddenCount > 1 ? 's' : ''}`)
+        : L(`展开其余 ${hiddenCount} 个文件`, `Show ${hiddenCount} more file${hiddenCount > 1 ? 's' : ''}`);
+      foldBtn.innerHTML = `<span>${escapeHtml(foldLabel)}</span><span class="ag-tf-fold-chev">${SVG_CHEV_DOWN_12}</span>`;
+      card.appendChild(foldBtn);
     }
   }
 
@@ -9792,6 +9846,10 @@
     return L(`${numStr} 字符`, `${numStr} chars`);
   }
 
+  function formatFileCardsFoldBadge(n) {
+    return SAVED_FEAT.i18n ? `${n} 个` : `${n} files`;
+  }
+
   function formatPasteSnippetMeta(lineCount, charCount) {
     if (lineCount > 1) {
       return L(`${Number(lineCount).toLocaleString('en-US')} 行`, `${Number(lineCount).toLocaleString('en-US')} lines`);
@@ -10445,8 +10503,8 @@
           'fileCards',
           '回合文件列表与右键打开菜单',
           'Turn File Cards & File Context Menu',
-          '在最终回答下方汇总本轮修改与附带的本地文件卡片，并为对话内的文件名右键及「打开 ⌄」提供 VS Code、打开方式、另存为、复制路径/内容与定位目录菜单',
-          'Lists edited and linked local files below the final answer with an Open dropdown, and enhances filename right-click in chat with Open, VS Code, Open With, Save As, Copy Path/Contents, and Reveal in Explorer/Finder'
+          '在最终回答下方以单行紧凑列表汇总本轮修改与关联的本地文件，支持超出阈值自动折叠，并为文件名右键及「打开 ⌄」提供 VS Code、打开方式、另存为、复制路径/内容与定位目录菜单',
+          'Lists edited and linked local files below the final answer in compact single-line rows with configurable auto-folding, and enhances filename right-click with Open, VS Code, Open With, Save As, Copy Path/Contents, and Reveal'
         ]
       ]
     },
@@ -10599,8 +10657,29 @@
                     Boolean(SAVED_FEAT[featKey])
                   )}"><span style="${inlineSwitchKnob(Boolean(SAVED_FEAT[featKey]))}"></span></button>
                 </div>${
-                  modKey === 'claudeUxLongPasteAttach'
+                  modKey === 'claudeUxFileCards'
                     ? `
+                <div class="ag-cux-settings-row ag-cux-settings-subrow" data-ag-cux-filecards-threshold-row${SAVED_FEAT.fileCards ? '' : ' hidden'}>
+                  <div style="min-width:0">
+                    <div class="ag-cux-settings-title">${escapeHtml(LP('自动折叠文件数阈值', 'Auto-Fold File Count Threshold'))}</div>
+                    <div class="ag-cux-settings-desc">${escapeHtml(
+                      LP(
+                        '单轮文件超过该数量时仅展示前 N 个，其余自动折叠并可一键展开（1 – 15 个）',
+                        'Show the first N files and collapse any additional files behind an expand toggle (1 – 15 files)'
+                      )
+                    )}</div>
+                  </div>
+                  <div class="ag-cux-range-wrap">
+                    <input type="range" class="ag-cux-range" data-ag-cux-filecards-range min="${FILE_CARDS_FOLD_MIN}" max="${FILE_CARDS_FOLD_MAX}" step="${FILE_CARDS_FOLD_STEP}" value="${currentFileCardsFoldThreshold}" style="--ag-range-pct:${Math.round(
+                      ((currentFileCardsFoldThreshold - FILE_CARDS_FOLD_MIN) / (FILE_CARDS_FOLD_MAX - FILE_CARDS_FOLD_MIN)) * 100
+                    )}%" aria-label="${escapeHtml(LP('自动折叠文件数阈值', 'Auto-Fold File Count Threshold'))}" />
+                    <span class="ag-cux-range-val" data-ag-cux-filecards-val>${escapeHtml(
+                      formatFileCardsFoldBadge(currentFileCardsFoldThreshold)
+                    )}</span>
+                  </div>
+                </div>`
+                    : modKey === 'claudeUxLongPasteAttach'
+                      ? `
                 <div class="ag-cux-settings-row ag-cux-settings-subrow" data-ag-cux-paste-threshold-row${SAVED_FEAT.longPasteAttach ? '' : ' hidden'}>
                   <div style="min-width:0">
                     <div class="ag-cux-settings-title">${escapeHtml(LP('自动转换字符阈值', 'Auto-Convert Character Threshold'))}</div>
@@ -10620,7 +10699,7 @@
                     )}</span>
                   </div>
                 </div>`
-                    : ''
+                      : ''
                 }`
                 )
                 .join('')}
@@ -10697,6 +10776,28 @@
         setLongPasteThresholdOverride(pasteRange.value);
       });
     }
+    const fcRange = panel.querySelector('[data-ag-cux-filecards-range]');
+    if (fcRange) {
+      const updateFileCardsPreview = (raw) => {
+        const next = normalizeFileCardsFoldThreshold(raw);
+        if (next === null) return null;
+        currentFileCardsFoldThreshold = next;
+        const pct = Math.round(((next - FILE_CARDS_FOLD_MIN) / (FILE_CARDS_FOLD_MAX - FILE_CARDS_FOLD_MIN)) * 100);
+        fcRange.style.setProperty('--ag-range-pct', `${pct}%`);
+        const valEl = panel.querySelector('[data-ag-cux-filecards-val]');
+        if (valEl) valEl.textContent = formatFileCardsFoldBadge(next);
+        if (FEAT.fileCards) syncTurnFileCards(collectPanes());
+        return next;
+      };
+      fcRange.addEventListener('input', () => {
+        if (!masterEnabled) return;
+        updateFileCardsPreview(fcRange.value);
+      });
+      fcRange.addEventListener('change', () => {
+        if (!masterEnabled) return;
+        setFileCardsFoldThresholdOverride(fcRange.value);
+      });
+    }
   }
 
   function applyImmediateFeatureEffects(featKey, on) {
@@ -10723,6 +10824,7 @@
       refreshProjectsLanguageUi();
       syncCustomizationsEnhancement();
       renderOverviewPanel(true);
+      if (FEAT.fileCards) syncTurnFileCards(collectPanes());
     } else if (featKey === 'projects') {
       if (!on) teardownProjectsWorkspace();
       else syncProjectsWorkspace();
@@ -10818,6 +10920,7 @@
       ...(Object.keys(patchSnapshot).length > 0 ? { patchModules: patchSnapshot } : {}),
       cjkFontScale: currentCjkScale,
       longPasteThreshold: currentLongPasteThreshold,
+      fileCardsFoldThreshold: currentFileCardsFoldThreshold,
       uiState: {
         recentCollapsed: Boolean(recentCollapsed),
         unifiedRecentCollapsed: Boolean(unifiedRecentCollapsed)
@@ -10862,6 +10965,17 @@
     currentLongPasteThreshold = next;
     localModOverrides.longPasteThreshold = next;
     persistUiPrefsToDaemon();
+    syncSettingsSwitchesUi();
+    flashSettingsSavedToast();
+  }
+
+  function setFileCardsFoldThresholdOverride(rawThreshold) {
+    const next = normalizeFileCardsFoldThreshold(rawThreshold);
+    if (next === null) return;
+    currentFileCardsFoldThreshold = next;
+    localModOverrides.fileCardsFoldThreshold = next;
+    persistUiPrefsToDaemon();
+    if (FEAT.fileCards) syncTurnFileCards(collectPanes());
     syncSettingsSwitchesUi();
     flashSettingsSavedToast();
   }
@@ -11095,6 +11209,22 @@
     const pasteVal = settingsPanelEl.querySelector('[data-ag-cux-paste-val]');
     if (pasteVal) {
       pasteVal.textContent = formatPasteThresholdBadge(currentLongPasteThreshold);
+    }
+    const fcRow = settingsPanelEl.querySelector('[data-ag-cux-filecards-threshold-row]');
+    if (fcRow) {
+      fcRow.hidden = !SAVED_FEAT.fileCards;
+    }
+    const fcRange = settingsPanelEl.querySelector('[data-ag-cux-filecards-range]');
+    if (fcRange) {
+      fcRange.value = String(currentFileCardsFoldThreshold);
+      const pct = Math.round(
+        ((currentFileCardsFoldThreshold - FILE_CARDS_FOLD_MIN) / (FILE_CARDS_FOLD_MAX - FILE_CARDS_FOLD_MIN)) * 100
+      );
+      fcRange.style.setProperty('--ag-range-pct', `${pct}%`);
+    }
+    const fcVal = settingsPanelEl.querySelector('[data-ag-cux-filecards-val]');
+    if (fcVal) {
+      fcVal.textContent = formatFileCardsFoldBadge(currentFileCardsFoldThreshold);
     }
   }
 

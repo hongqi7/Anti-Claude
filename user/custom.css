@@ -8169,8 +8169,8 @@ button[data-ag-archived-restore-btn="1"]::before {
 .ag-tf-row {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 10px 12px;
+  gap: 10px;
+  padding: 6px 10px;
   min-width: 0;
   transition: background-color 120ms ease;
 }
@@ -8194,15 +8194,20 @@ button[data-ag-archived-restore-btn="1"]::before {
 }
 
 .ag-tf-icon {
-  width: 34px;
-  height: 34px;
-  border-radius: 9px;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
   background-color: rgba(0, 0, 0, 0.045);
   color: #5C5B57;
+}
+
+.ag-tf-icon svg {
+  width: 14px;
+  height: 14px;
 }
 
 :is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-tf-icon {
@@ -8234,15 +8239,19 @@ button[data-ag-archived-restore-btn="1"]::before {
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
-  flex-direction: column;
-  gap: 1px;
+  flex-direction: row;
+  align-items: baseline;
+  gap: 8px;
+  overflow: hidden;
 }
 
 .ag-tf-name {
+  flex: 0 1 auto;
+  min-width: 0;
   font-family: var(--font-sans);
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 500;
-  line-height: 1.38;
+  line-height: 1.35;
   color: var(--foreground, #191918);
   white-space: nowrap;
   overflow: hidden;
@@ -8250,16 +8259,16 @@ button[data-ag-archived-restore-btn="1"]::before {
 }
 
 .ag-tf-sub {
+  flex: 0 0 auto;
+  max-width: 48%;
   font-family: var(--font-sans);
-  font-size: 12px;
+  font-size: 11.5px;
   line-height: 1.35;
   color: var(--muted-foreground, #787774);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  display: flex;
-  align-items: center;
-  gap: 6px;
+  display: block;
 }
 
 .ag-tf-diff-add {
@@ -8284,7 +8293,7 @@ button[data-ag-archived-restore-btn="1"]::before {
   display: inline-flex;
   align-items: stretch;
   flex-shrink: 0;
-  border-radius: 8px;
+  border-radius: 7px;
   border: 1px solid rgba(0, 0, 0, 0.12);
   background-color: transparent;
   overflow: hidden;
@@ -8299,23 +8308,23 @@ button[data-ag-archived-restore-btn="1"]::before {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 28px;
+  height: 25px;
   border: none;
   background: transparent;
   color: var(--foreground, #191918);
   font-family: var(--font-sans);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
   transition: background-color 120ms ease;
 }
 
 .ag-tf-open-btn {
-  padding: 0 9px 0 11px;
+  padding: 0 8px 0 10px;
 }
 
 .ag-tf-more-btn {
-  padding: 0 7px;
+  padding: 0 6px;
   border-left: 1px solid rgba(0, 0, 0, 0.08);
   color: var(--muted-foreground, #787774);
 }
@@ -8333,6 +8342,52 @@ button[data-ag-archived-restore-btn="1"]::before {
 :is(html[data-ag-theme-mode="dark"] body, body.dark) :is(.ag-tf-open-btn, .ag-tf-more-btn):hover,
 :is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-tf-more-btn[aria-expanded="true"] {
   background-color: rgba(255, 255, 255, 0.08);
+}
+
+.ag-tf-fold-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 6px 12px;
+  border: none;
+  border-top: 1px solid rgba(0, 0, 0, 0.06);
+  background-color: rgba(0, 0, 0, 0.014);
+  color: var(--muted-foreground, #787774);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.ag-tf-fold-btn:hover {
+  background-color: rgba(0, 0, 0, 0.036);
+  color: var(--foreground, #191918);
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-tf-fold-btn {
+  border-top-color: rgba(255, 255, 255, 0.07);
+  background-color: rgba(255, 255, 255, 0.02);
+  color: #A8A7A2;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-tf-fold-btn:hover {
+  background-color: rgba(255, 255, 255, 0.05);
+  color: var(--foreground, #ECECE9);
+}
+
+.ag-tf-fold-chev {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 160ms ease;
+}
+
+.ag-tf-fold-btn[aria-expanded="true"] .ag-tf-fold-chev {
+  transform: rotate(180deg);
 }
 
 #ag-file-action-menu,
