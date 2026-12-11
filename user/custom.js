@@ -100,7 +100,8 @@
     codeFold: effectiveModBool('claudeUxCodeFold', true),
     fileReveal: effectiveModBool('claudeUxFileReveal', true),
     overviewPanel: effectiveModBool('claudeUxOverviewPanel', true),
-    fileCards: effectiveModBool('claudeUxFileCards', true)
+    fileCards: effectiveModBool('claudeUxFileCards', true),
+    autoZhTitle: effectiveModBool('claudeUxAutoZhTitle', false)
   };
   const FEAT = Object.assign({}, SAVED_FEAT);
   function syncEffectiveFeat() {
@@ -7584,12 +7585,18 @@
     const groupsById = new Map();
     const projectLabels = new Map();
 
+    const isActionsCtxObj = (obj) =>
+      Boolean(obj && (typeof obj.updateConversationAnnotations === 'function' || typeof obj.deleteCascadeTrajectory === 'function'));
+
     const scanFiber = (startFiber, maxDepth) => {
       for (let cur = startFiber, d = 0; cur && d < maxDepth; d++, cur = cur.return) {
         const p = cur.memoizedProps;
         if (p && p.sidebarStore && !store) store = p.sidebarStore;
         if (p && p.sidebarRouter && !router) router = p.sidebarRouter;
         if (p && p.sidebarActions && !actionsCtx) actionsCtx = p.sidebarActions;
+        // 兼容 React Context.Provider 将上下文对象挂在 memoizedProps.value 上的情况
+        if (!actionsCtx && p && isActionsCtxObj(p.value)) actionsCtx = p.value;
+        if (!actionsCtx && p && isActionsCtxObj(p.actions)) actionsCtx = p.actions;
         if (p && Array.isArray(p.sidebarGroups) && !groupsById.size) {
           for (const g of p.sidebarGroups) {
             if (g && g.id) {
@@ -7627,11 +7634,7 @@
           if (!stepHandler && mv && mv.stepHandler && typeof mv.stepHandler.openConversation === 'function') {
             stepHandler = mv.stepHandler;
           }
-          if (
-            !actionsCtx &&
-            mv &&
-            (typeof mv.updateConversationAnnotations === 'function' || typeof mv.deleteCascadeTrajectory === 'function')
-          ) {
+          if (!actionsCtx && isActionsCtxObj(mv)) {
             actionsCtx = mv;
           }
         }
@@ -7639,10 +7642,47 @@
       }
     };
 
-    scanFiber(f, 36);
+    // 若向上扫描未命中 actionsCtx，有限深度向下遍历侧栏子树（覆盖消费者位于行内菜单组件的情况）
+    const scanActionsDownward = (rootFiber, maxNodes = 120) => {
+      if (!rootFiber || actionsCtx) return;
+      const queue = [rootFiber];
+      let visited = 0;
+      while (queue.length && visited < maxNodes && !actionsCtx) {
+        const cur = queue.shift();
+        if (!cur) continue;
+        visited++;
+        const p = cur.memoizedProps;
+        if (p) {
+          if (isActionsCtxObj(p.sidebarActions)) {
+            actionsCtx = p.sidebarActions;
+            break;
+          }
+          if (isActionsCtxObj(p.value)) {
+            actionsCtx = p.value;
+            break;
+          }
+        }
+        for (let dep = cur.dependencies && cur.dependencies.firstContext; dep; dep = dep.next) {
+          if (isActionsCtxObj(dep.memoizedValue)) {
+            actionsCtx = dep.memoizedValue;
+            break;
+          }
+        }
+        if (actionsCtx) break;
+        if (cur.child) queue.push(cur.child);
+        if (cur.sibling) queue.push(cur.sibling);
+      }
+    };
+
+    scanFiber(f, 64);
     if (!actionsCtx) {
-      const anyRow = sidebar.querySelector('[data-testid="conversation-row-sidebar"]');
-      if (anyRow) scanFiber(activeReactFiber(anyRow), 36);
+      const anyRow =
+        sidebar.querySelector('[data-testid="conversation-row-sidebar"]') ||
+        document.querySelector('[data-testid="conversation-row-sidebar"]');
+      if (anyRow) scanFiber(activeReactFiber(anyRow), 64);
+    }
+    if (!actionsCtx && f) {
+      scanActionsDownward(f, 120);
     }
     if (!store) return null;
     if (actionsCtx) cachedSidebarActionsCtx = actionsCtx;
@@ -8073,6 +8113,7 @@
     recentRenamingId = '';
     recentLastSig = '';
     if (commit && id && nextVal && nextVal !== orig) {
+      markAutoZhTitleSkipped(id);
       mutateRecentConversationAnnotation(id, { title: nextVal }, findSidebarBindings());
     }
     syncSidebarEnhancements();
@@ -8630,6 +8671,430 @@
     sec.innerHTML = `${headerHtml}${rowsHtml}`;
   }
 
+  /* --------------------------------------------------------------------------
+   * 8a-2. Auto-Translate Newly Generated English Conversation Titles to Chinese
+   *       - Strictly scopes to conversations created AFTER this feature is enabled
+   *       - Never touches existing historical conversations or user-renamed titles
+   *       - Calls daemon RPC `translateTitle` and persists via `updateConversationAnnotations`
+   * -------------------------------------------------------------------------- */
+  const AUTO_ZH_TITLE_STORAGE_KEY = 'ag_claude_ux_auto_zh_title_v1';
+  const AUTO_ZH_TITLE_MAX_STORED = 400;
+  const AUTO_ZH_TITLE_MAX_RETRIES = 2;
+  const AUTO_ZH_TITLE_RETRY_DELAY_MS = 12000;
+  const AUTO_ZH_TITLE_ACTIONS_WAIT_MS = 2000;
+  const AUTO_ZH_TITLE_MAX_ACTIONS_WAITS = 15;
+  const AUTO_ZH_TITLE_RPC_TIMEOUT_MS = 18000;
+  const AUTO_ZH_TITLE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const AUTO_ZH_TITLE_CJK_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+  const AUTO_ZH_TITLE_PLACEHOLDER_RE =
+    /^(?:new\s+(?:conversation|chat)|untitled(?:\s+conversation)?|conversation|generating(?:\s+title)?|thinking|新对话|新会话|未命名(?:对话|会话)?|生成中|\.{2,}|…+)$/i;
+
+  let autoZhTitleStoreCache = null;
+  let autoZhTitleBaselineReady = false;
+  let autoZhTitleSessionStartSec = Math.floor(Date.now() / 1000);
+  const autoZhTitleBaselineIds = new Set();
+  const autoZhTitlePendingNewIds = new Set();
+  const autoZhTitleInFlightIds = new Set();
+  const autoZhTitleRetryCounts = new Map();
+  const autoZhTitleActionsWaitCounts = new Map();
+  const autoZhTitleNextRetryAt = new Map();
+  let autoZhTitleRetryTimer = 0;
+  let autoZhTitleRetryDueAt = 0;
+  const autoZhTitleDebugEvents = [];
+
+  // 记录轻量诊断状态，便于在桌面端排查自动翻译未触发或失败原因
+  function recordAutoZhTitleDebug(event, detail = {}) {
+    try {
+      autoZhTitleDebugEvents.push(Object.assign({ at: Date.now(), event }, detail));
+      if (autoZhTitleDebugEvents.length > 20) {
+        autoZhTitleDebugEvents.splice(0, autoZhTitleDebugEvents.length - 20);
+      }
+      window.__agAutoZhTitleDebug = {
+        enabled: Boolean(FEAT.autoZhTitle),
+        baselineReady: autoZhTitleBaselineReady,
+        baselineCount: autoZhTitleBaselineIds.size,
+        pendingCount: autoZhTitlePendingNewIds.size,
+        inFlightCount: autoZhTitleInFlightIds.size,
+        hasActionsCtx: Boolean(cachedSidebarActionsCtx),
+        events: autoZhTitleDebugEvents.slice()
+      };
+    } catch {}
+  }
+
+  // 兼容 proto { seconds }、秒/毫秒时间戳与 ISO 日期字符串
+  function autoZhTimestampSec(ts) {
+    if (!ts) return 0;
+    if (typeof ts === 'number') {
+      if (!Number.isFinite(ts) || ts <= 0) return 0;
+      return ts > 1e11 ? Math.floor(ts / 1000) : Math.floor(ts);
+    }
+    if (typeof ts === 'bigint') {
+      const n = Number(ts);
+      return Number.isFinite(n) && n > 0 ? (n > 1e11 ? Math.floor(n / 1000) : Math.floor(n)) : 0;
+    }
+    if (typeof ts === 'string') {
+      const s = ts.trim();
+      if (!s) return 0;
+      if (/^\d+$/.test(s)) {
+        const n = Number(s);
+        return Number.isFinite(n) && n > 0 ? (n > 1e11 ? Math.floor(n / 1000) : Math.floor(n)) : 0;
+      }
+      const parsed = Date.parse(s);
+      return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed / 1000) : 0;
+    }
+    if (typeof ts === 'object' && ts.seconds !== undefined && ts.seconds !== null) {
+      const n = Number(ts.seconds);
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    }
+    return 0;
+  }
+
+  function loadAutoZhTitleStore() {
+    if (autoZhTitleStoreCache) return autoZhTitleStoreCache;
+    let parsed = null;
+    try {
+      if (typeof localStorage === 'object' && localStorage) {
+        const raw = localStorage.getItem(AUTO_ZH_TITLE_STORAGE_KEY);
+        if (raw) parsed = JSON.parse(raw);
+      }
+    } catch {}
+    const nowSec = Math.floor(Date.now() / 1000);
+    const enabledAtSec =
+      parsed && Number.isFinite(Number(parsed.enabledAtSec)) && Number(parsed.enabledAtSec) > 0
+        ? Math.floor(Number(parsed.enabledAtSec))
+        : nowSec;
+    const handled = parsed && parsed.handled && typeof parsed.handled === 'object' ? parsed.handled : {};
+    const skipped = parsed && parsed.skipped && typeof parsed.skipped === 'object' ? parsed.skipped : {};
+    autoZhTitleStoreCache = { v: 1, enabledAtSec, handled, skipped };
+    if (!parsed || !parsed.enabledAtSec) saveAutoZhTitleStore();
+    return autoZhTitleStoreCache;
+  }
+
+  function pruneAutoZhTitleMap(obj, maxEntries) {
+    const keys = Object.keys(obj);
+    if (keys.length <= maxEntries) return;
+    keys.sort((a, b) => {
+      const va = obj[a];
+      const vb = obj[b];
+      const ta = typeof va === 'number' ? va : Number(va && va.at) || 0;
+      const tb = typeof vb === 'number' ? vb : Number(vb && vb.at) || 0;
+      return ta - tb;
+    });
+    const drop = keys.length - maxEntries;
+    for (let i = 0; i < drop; i++) delete obj[keys[i]];
+  }
+
+  function saveAutoZhTitleStore() {
+    if (!autoZhTitleStoreCache) return;
+    pruneAutoZhTitleMap(autoZhTitleStoreCache.handled, AUTO_ZH_TITLE_MAX_STORED);
+    pruneAutoZhTitleMap(autoZhTitleStoreCache.skipped, AUTO_ZH_TITLE_MAX_STORED);
+    try {
+      if (typeof localStorage === 'object' && localStorage) {
+        localStorage.setItem(AUTO_ZH_TITLE_STORAGE_KEY, JSON.stringify(autoZhTitleStoreCache));
+      }
+    } catch {}
+  }
+
+  function markAutoZhTitleSkipped(id) {
+    if (!id) return;
+    autoZhTitleBaselineIds.add(id);
+    autoZhTitlePendingNewIds.delete(id);
+    autoZhTitleRetryCounts.delete(id);
+    autoZhTitleActionsWaitCounts.delete(id);
+    autoZhTitleNextRetryAt.delete(id);
+    const st = loadAutoZhTitleStore();
+    st.skipped[id] = Date.now();
+    saveAutoZhTitleStore();
+  }
+
+  function isPlaceholderConversationTitle(title) {
+    const t = String(title || '').trim();
+    if (!t) return true;
+    if (AUTO_ZH_TITLE_UUID_RE.test(t)) return true;
+    return AUTO_ZH_TITLE_PLACEHOLDER_RE.test(t);
+  }
+
+  function isAutoEnglishConversationTitle(title) {
+    const t = String(title || '').trim();
+    if (t.length < 2 || t.length > 180) return false;
+    if (isPlaceholderConversationTitle(t)) return false;
+    if (AUTO_ZH_TITLE_CJK_RE.test(t)) return false;
+    return /[A-Za-z]{2,}/.test(t);
+  }
+
+  function getSummaryRawTitle(summary) {
+    if (!summary || typeof summary !== 'object') return '';
+    return String((summary.annotations && summary.annotations.title) || summary.summary || '').trim();
+  }
+
+  // 判断会话是否属于当前用户可见的顶层对话（排除归档、子代理、对战分支等；放行当前活跃会话与项目内新会话）
+  function isEligibleAutoZhTitleSummary(id, summary, state, activeId) {
+    if (!id || !summary) return false;
+    if (summary.annotations && summary.annotations.archived) return false;
+    if (summary.trajectoryMetadata && summary.trajectoryMetadata.parentConversationId) return false;
+    if (summary.trajectoryMetadata && summary.trajectoryMetadata.isBattleModeFork) return false;
+    if (
+      summary.trajectoryMetadata &&
+      summary.trajectoryMetadata.sourceMetadata &&
+      summary.trajectoryMetadata.sourceMetadata.hideFromConversationList
+    ) {
+      return false;
+    }
+    if (SIDEBAR_IGNORED_TYPES.has(summary.trajectoryType)) return false;
+    if (isSidebarVisibleSummary(id, summary, state)) return true;
+    if (activeId && id === activeId) return true;
+    const byProject = state && state.trajectorySummaries && state.trajectorySummaries.indexes && state.trajectorySummaries.indexes.byProject;
+    if (byProject && typeof byProject === 'object') {
+      for (const projIds of Object.values(byProject)) {
+        if (hasIndexKey(projIds, id)) return true;
+      }
+    }
+    return false;
+  }
+
+  // 合并主 summaries 与 externalSummaries，避免新建项目/外部会话漏扫
+  function collectAutoZhSummaryEntries(state) {
+    const out = new Map();
+    const primary = (state && state.trajectorySummaries && state.trajectorySummaries.summaries) || null;
+    if (primary && typeof primary === 'object') {
+      for (const [id, sum] of Object.entries(primary)) {
+        if (id && sum) out.set(id, sum);
+      }
+    }
+    const external = (state && state.trajectorySummaries && state.trajectorySummaries.externalSummaries) || null;
+    if (external && typeof external === 'object') {
+      for (const [id, sum] of Object.entries(external)) {
+        if (id && sum && !out.has(id)) out.set(id, sum);
+      }
+    }
+    return out;
+  }
+
+  function resetAutoZhTitleRuntime({ resetBaseline = false } = {}) {
+    if (autoZhTitleRetryTimer) {
+      cancelLater(autoZhTitleRetryTimer);
+      autoZhTitleRetryTimer = 0;
+      autoZhTitleRetryDueAt = 0;
+    }
+    autoZhTitleInFlightIds.clear();
+    autoZhTitleRetryCounts.clear();
+    autoZhTitleActionsWaitCounts.clear();
+    autoZhTitleNextRetryAt.clear();
+    if (resetBaseline) {
+      autoZhTitleBaselineReady = false;
+      autoZhTitleBaselineIds.clear();
+      autoZhTitlePendingNewIds.clear();
+      autoZhTitleSessionStartSec = Math.floor(Date.now() / 1000);
+      const st = loadAutoZhTitleStore();
+      st.enabledAtSec = autoZhTitleSessionStartSec;
+      saveAutoZhTitleStore();
+    }
+    if (disposed) {
+      try {
+        delete window.__agAutoZhTitleDebug;
+      } catch {}
+    }
+  }
+
+  function scheduleAutoZhTitleRetry(delayMs = AUTO_ZH_TITLE_RETRY_DELAY_MS) {
+    if (disposed || !FEAT.autoZhTitle) return;
+    const d = Math.max(500, Number(delayMs) || AUTO_ZH_TITLE_RETRY_DELAY_MS);
+    const dueAt = Date.now() + d;
+    if (autoZhTitleRetryTimer && autoZhTitleRetryDueAt > 0 && autoZhTitleRetryDueAt <= dueAt) return;
+    if (autoZhTitleRetryTimer) {
+      cancelLater(autoZhTitleRetryTimer);
+      autoZhTitleRetryTimer = 0;
+    }
+    autoZhTitleRetryDueAt = dueAt;
+    autoZhTitleRetryTimer = later(() => {
+      autoZhTitleRetryTimer = 0;
+      autoZhTitleRetryDueAt = 0;
+      if (!disposed && FEAT.autoZhTitle) scheduleSidebarSync();
+    }, d);
+  }
+
+  function scheduleAutoZhTitleFailureRetry(id, reason) {
+    const tries = (autoZhTitleRetryCounts.get(id) || 0) + 1;
+    autoZhTitleRetryCounts.set(id, tries);
+    autoZhTitleNextRetryAt.set(id, Date.now() + AUTO_ZH_TITLE_RETRY_DELAY_MS);
+    recordAutoZhTitleDebug('retry_scheduled', { id, tries, reason });
+    if (tries <= AUTO_ZH_TITLE_MAX_RETRIES) {
+      scheduleAutoZhTitleRetry(AUTO_ZH_TITLE_RETRY_DELAY_MS);
+    }
+  }
+
+  async function runAutoZhTitleTranslate(id, origTitle, bindings) {
+    if (disposed || !FEAT.autoZhTitle || !id || !origTitle) return;
+    if (typeof window.__agProjectCall !== 'function') {
+      recordAutoZhTitleDebug('rpc_unavailable', { id });
+      return;
+    }
+    const act = getSidebarActionsCtx(bindings);
+    if (!act || typeof act.updateConversationAnnotations !== 'function') {
+      // actionsCtx 尚未挂载时不消耗翻译重试额度，按较短冷却间隔等待侧栏/上下文就绪
+      const waits = (autoZhTitleActionsWaitCounts.get(id) || 0) + 1;
+      autoZhTitleActionsWaitCounts.set(id, waits);
+      autoZhTitleNextRetryAt.set(id, Date.now() + AUTO_ZH_TITLE_ACTIONS_WAIT_MS);
+      recordAutoZhTitleDebug('wait_actions_ctx', { id, waits });
+      if (waits <= AUTO_ZH_TITLE_MAX_ACTIONS_WAITS) {
+        scheduleAutoZhTitleRetry(AUTO_ZH_TITLE_ACTIONS_WAIT_MS);
+      }
+      return;
+    }
+    autoZhTitleActionsWaitCounts.delete(id);
+    autoZhTitleInFlightIds.add(id);
+    try {
+      const res = await window.__agProjectCall('translateTitle', { text: origTitle, targetLang: 'zh-CN' }, AUTO_ZH_TITLE_RPC_TIMEOUT_MS);
+      if (disposed || !FEAT.autoZhTitle) return;
+      const storeRec = loadAutoZhTitleStore();
+      if (storeRec.skipped[id] || storeRec.handled[id] || recentRenamingId === id) return;
+      const translated = res && res.ok && typeof res.translated === 'string' ? res.translated.trim() : '';
+      if (!translated) {
+        scheduleAutoZhTitleFailureRetry(id, (res && res.error) || 'empty_translation');
+        return;
+      }
+      // 翻译返回后重读最新会话标题，区分用户手动重命名与系统自动精炼英文标题
+      const latestBindings = findSidebarBindings() || resolveProjectsStoreAndBindings().bindings || bindings;
+      const latestState =
+        latestBindings && latestBindings.store && typeof latestBindings.store.getState === 'function'
+          ? latestBindings.store.getState()
+          : null;
+      const latestEntries = latestState ? collectAutoZhSummaryEntries(latestState) : null;
+      if (latestEntries && latestEntries.has(id)) {
+        const latestSum = latestEntries.get(id);
+        const currentTitle = getSummaryRawTitle(latestSum);
+        if (currentTitle !== origTitle) {
+          const annotTitle = String((latestSum && latestSum.annotations && latestSum.annotations.title) || '').trim();
+          const summaryText = String((latestSum && latestSum.summary) || '').trim();
+          const isAutoRefinedEnglish =
+            isAutoEnglishConversationTitle(currentTitle) && (!annotTitle || annotTitle === summaryText);
+          if (isAutoRefinedEnglish) {
+            recordAutoZhTitleDebug('title_refined_retry', { id, from: origTitle, to: currentTitle });
+            scheduleSidebarSync();
+            return;
+          }
+          recordAutoZhTitleDebug('title_changed_skip', { id, from: origTitle, to: currentTitle });
+          markAutoZhTitleSkipped(id);
+          return;
+        }
+      }
+      const ok = await mutateRecentConversationAnnotation(id, { title: translated }, latestBindings);
+      if (ok) {
+        storeRec.handled[id] = { orig: origTitle, zh: translated, at: Date.now() };
+        saveAutoZhTitleStore();
+        autoZhTitleBaselineIds.add(id);
+        autoZhTitlePendingNewIds.delete(id);
+        autoZhTitleRetryCounts.delete(id);
+        autoZhTitleActionsWaitCounts.delete(id);
+        autoZhTitleNextRetryAt.delete(id);
+        recordAutoZhTitleDebug('translated', { id, orig: origTitle, zh: translated, provider: res && res.provider });
+      } else {
+        scheduleAutoZhTitleFailureRetry(id, 'annotate_failed');
+      }
+    } catch {
+      scheduleAutoZhTitleFailureRetry(id, 'rpc_exception');
+    } finally {
+      autoZhTitleInFlightIds.delete(id);
+    }
+  }
+
+  function syncAutoZhTitles(bindings, state, activeId = '') {
+    if (disposed || !FEAT.autoZhTitle || !state) return;
+    const summaryEntries = collectAutoZhSummaryEntries(state);
+    if (!summaryEntries.size) return;
+
+    const storeRec = loadAutoZhTitleStore();
+    // 仅以开关启用时间为基线并留出 60s 缓冲，避免热重载或时钟偏差误判新对话为历史会话
+    const anchorSec = storeRec.enabledAtSec || autoZhTitleSessionStartSec;
+    const minSec = anchorSec - 60;
+    const nowMs = Date.now();
+
+    // 首次快照：把已带真实标题的历史会话全部纳入基线，确保历史对话不受影响
+    if (!autoZhTitleBaselineReady) {
+      autoZhTitleBaselineReady = true;
+      for (const [id, sum] of summaryEntries.entries()) {
+        const rawTitle = getSummaryRawTitle(sum);
+        if (isPlaceholderConversationTitle(rawTitle)) {
+          autoZhTitlePendingNewIds.add(id);
+        } else {
+          autoZhTitleBaselineIds.add(id);
+        }
+      }
+      recordAutoZhTitleDebug('baseline_ready', { total: summaryEntries.size });
+      return;
+    }
+
+    const candidates = [];
+    for (const [id, sum] of summaryEntries.entries()) {
+      if (
+        !id ||
+        autoZhTitleBaselineIds.has(id) ||
+        autoZhTitleInFlightIds.has(id) ||
+        storeRec.handled[id] ||
+        storeRec.skipped[id] ||
+        recentRenamingId === id
+      ) {
+        continue;
+      }
+      if (!sum || !isEligibleAutoZhTitleSummary(id, sum, state, activeId)) continue;
+      const rawTitle = getSummaryRawTitle(sum);
+      if (isPlaceholderConversationTitle(rawTitle)) {
+        autoZhTitlePendingNewIds.add(id);
+        continue;
+      }
+      const nextRetryAt = autoZhTitleNextRetryAt.get(id) || 0;
+      if (nextRetryAt > nowMs) continue;
+      const retries = autoZhTitleRetryCounts.get(id) || 0;
+      if (retries > AUTO_ZH_TITLE_MAX_RETRIES) continue;
+      const waits = autoZhTitleActionsWaitCounts.get(id) || 0;
+      if (waits > AUTO_ZH_TITLE_MAX_ACTIONS_WAITS) continue;
+
+      const createdSec = autoZhTimestampSec(sum.createdTime);
+      const lastModSec = autoZhTimestampSec(sum.lastModifiedTime);
+      const observedFromNew = autoZhTitlePendingNewIds.has(id);
+      if (!observedFromNew) {
+        if (createdSec > 0 && createdSec < minSec) {
+          autoZhTitleBaselineIds.add(id);
+          continue;
+        }
+        if (createdSec === 0 && lastModSec > 0 && lastModSec < minSec) {
+          autoZhTitleBaselineIds.add(id);
+          continue;
+        }
+      }
+
+      if (!isAutoEnglishConversationTitle(rawTitle)) {
+        // 新对话在模型生成英文标题前，常短暂显示用户首条中文消息；未显式手动改名时先保留观察，不永久拉黑
+        const hasManualAnnotTitle = Boolean(sum.annotations && String(sum.annotations.title || '').trim());
+        const isFreshOrPending =
+          observedFromNew ||
+          (createdSec > 0 && createdSec >= minSec) ||
+          (createdSec === 0 && (lastModSec === 0 || lastModSec >= minSec));
+        if (!hasManualAnnotTitle && isFreshOrPending) {
+          autoZhTitlePendingNewIds.add(id);
+          continue;
+        }
+        autoZhTitleBaselineIds.add(id);
+        autoZhTitlePendingNewIds.delete(id);
+        continue;
+      }
+      candidates.push({ id, title: rawTitle, observedFromNew });
+    }
+
+    // 防御历史分页懒加载（单次涌入 ≥3 条未见过且非占位起步的会话时批量纳入基线）
+    const unseenBatch = candidates.filter((c) => !c.observedFromNew);
+    if (unseenBatch.length >= 3) {
+      for (const c of unseenBatch) autoZhTitleBaselineIds.add(c.id);
+      const pendingOnly = candidates.filter((c) => c.observedFromNew);
+      for (const c of pendingOnly) runAutoZhTitleTranslate(c.id, c.title, bindings);
+      return;
+    }
+
+    for (const c of candidates) {
+      runAutoZhTitleTranslate(c.id, c.title, bindings);
+    }
+  }
+
   function scheduleSidebarSync() {
     if (disposed || sidebarSyncTimer) return;
     sidebarSyncTimer = later(() => {
@@ -8651,7 +9116,8 @@
     if (disposed) return;
     restoreLegacySidebarCjkNodes();
     const unifiedRecentsOn = Boolean(FEAT.hideSidebarProjects);
-    if (!FEAT.folderStatus && !FEAT.recentSection && !unifiedRecentsOn) {
+    const needSidebarUi = Boolean(FEAT.folderStatus || FEAT.recentSection || unifiedRecentsOn);
+    if (!needSidebarUi && !FEAT.autoZhTitle) {
       if (sidebarStoreUnsub) {
         sidebarStoreUnsub();
         sidebarStoreUnsub = null;
@@ -8661,8 +9127,8 @@
       removeRecentSection();
       return;
     }
-    const bindings = findSidebarBindings();
-    if (!bindings) {
+    const bindings = findSidebarBindings() || (FEAT.autoZhTitle ? resolveProjectsStoreAndBindings().bindings : null);
+    if (!bindings || !bindings.store) {
       if (unifiedRecentsOn) clearSidebarHideNativeProjects();
       return;
     }
@@ -8681,8 +9147,16 @@
     const state = bindings.store.getState();
     const activeId = getActiveCascadeId();
     const hasFocus = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
-    syncFolderStatusBadges(bindings, state, activeId, hasFocus);
-    syncRecentSection(bindings, state, activeId, hasFocus);
+    if (needSidebarUi) {
+      syncFolderStatusBadges(bindings, state, activeId, hasFocus);
+      syncRecentSection(bindings, state, activeId, hasFocus);
+    } else {
+      clearAllFolderBadges();
+      removeRecentSection();
+    }
+    if (FEAT.autoZhTitle) {
+      syncAutoZhTitles(bindings, state, activeId);
+    }
     if (FEAT.projects && projectsQuickDrawerOpen) syncProjectsQuickDrawer();
   }
 
@@ -10369,6 +10843,14 @@
           'Chinese UI Localization',
           '将 Antigravity 原生界面与增强面板切换为简体中文（默认关闭，保持英文原版界面）',
           'Translate Antigravity UI and enhancement panels into Simplified Chinese (English by default)'
+        ],
+        [
+          'claudeUxAutoZhTitle',
+          'autoZhTitle',
+          '新对话标题自动译为中文',
+          'Auto-Translate New Chat Titles to Chinese',
+          '仅对开启后新生成的英文对话标题自动翻译并持久保存为中文，不影响历史会话或手动重命名（仅发送标题文本，不上传对话内容）',
+          'Automatically translates newly generated English chat titles into Simplified Chinese and persists them without touching history or manual renames (sends title text only)'
         ]
       ]
     },
@@ -10776,6 +11258,8 @@
     } else if (featKey === 'overviewPanel') {
       if (!on) teardownOverviewPanel();
       else syncOverviewPanel(true);
+    } else if (featKey === 'autoZhTitle') {
+      resetAutoZhTitleRuntime({ resetBaseline: Boolean(on) });
     }
     syncSidebarEnhancements();
     scheduleSync();
@@ -10928,6 +11412,7 @@
       teardownCustomizationsEnhancement();
       teardownOverviewPanel();
       teardownNativeThemeYield();
+      resetAutoZhTitleRuntime();
       teardownCodeBlocks();
       clearAllTurnProcFolds();
       clearAllTurnFileCards();
@@ -10981,6 +11466,9 @@
         try {
           ctx.setMasterEnabled(true);
         } catch {}
+      }
+      if (FEAT.autoZhTitle) {
+        resetAutoZhTitleRuntime({ resetBaseline: true });
       }
       applyUiI18nState(FEAT.i18n);
       if (settingsSidebarRef && settingsSidebarRef.isConnected) {
@@ -12998,17 +13486,22 @@
     let bindings = findSidebarBindings();
     let store = (bindings && bindings.store) || sidebarStoreRef || null;
     let router = (bindings && bindings.router) || null;
-    if (!store || !router) {
+    let actionsCtx = (bindings && bindings.actionsCtx) || cachedSidebarActionsCtx || null;
+    const isActionsCtxObj = (obj) =>
+      Boolean(obj && (typeof obj.updateConversationAnnotations === 'function' || typeof obj.deleteCascadeTrajectory === 'function'));
+    if (!store || !router || !actionsCtx) {
       const rootEl = document.getElementById('root');
       const anchors = [
+        document.querySelector('[data-testid="conversation-row-sidebar"]'),
         document.querySelector('[data-testid="project-header"]'),
         document.querySelector('[data-testid="automations-button"]'),
         document.querySelector('.bg-sidebar'),
+        document.querySelector('[data-testid="conversation-view"]'),
         rootEl && rootEl.firstElementChild
       ];
       for (const anchor of anchors) {
         let f = anchor ? activeReactFiber(anchor) : null;
-        for (let d = 0; f && d < 42 && (!store || !router); d++, f = f.return) {
+        for (let d = 0; f && d < 64 && (!store || !router || !actionsCtx); d++, f = f.return) {
           const mp = f.memoizedProps;
           if (!store && mp && mp.sidebarStore && typeof mp.sidebarStore.getState === 'function') {
             store = mp.sidebarStore;
@@ -13019,6 +13512,12 @@
           if (!router && mp && mp.value && typeof mp.value.navigate === 'function' && mp.value.state && mp.value.state.location) {
             router = mp.value;
           }
+          if (!actionsCtx && mp && isActionsCtxObj(mp.sidebarActions)) {
+            actionsCtx = mp.sidebarActions;
+          }
+          if (!actionsCtx && mp && isActionsCtxObj(mp.value)) {
+            actionsCtx = mp.value;
+          }
           for (let dep = f.dependencies && f.dependencies.firstContext; dep; dep = dep.next) {
             const mv = dep.memoizedValue;
             if (!store && mv && mv.store && typeof mv.store.getState === 'function') {
@@ -13027,15 +13526,22 @@
             if (!router && mv && typeof mv.navigate === 'function' && mv.state && mv.state.location) {
               router = mv;
             }
+            if (!actionsCtx && isActionsCtxObj(mv)) {
+              actionsCtx = mv;
+            }
           }
         }
-        if (store && router) break;
+        if (store && router && actionsCtx) break;
       }
     }
-    if (!bindings && (store || router)) {
-      bindings = { store, router, stepHandler: null, actionsCtx: null, groupsById: new Map(), projectLabels: new Map() };
-    } else if (bindings && router && !bindings.router) {
-      bindings = Object.assign({}, bindings, { router });
+    if (actionsCtx) cachedSidebarActionsCtx = actionsCtx;
+    if (!bindings && (store || router || actionsCtx)) {
+      bindings = { store, router, stepHandler: null, actionsCtx, groupsById: new Map(), projectLabels: new Map() };
+    } else if (bindings && ((router && !bindings.router) || (actionsCtx && !bindings.actionsCtx))) {
+      bindings = Object.assign({}, bindings, {
+        router: bindings.router || router,
+        actionsCtx: bindings.actionsCtx || actionsCtx
+      });
     }
     return { store, bindings };
   }
@@ -19005,6 +19511,7 @@
     teardownCustomizationsEnhancement();
     teardownOverviewPanel();
     teardownNativeThemeYield();
+    resetAutoZhTitleRuntime();
     if (prefStoreUnsub) {
       try {
         prefStoreUnsub();
