@@ -10527,6 +10527,376 @@
   let settingsStatsUnlinkedOpen = false;
   let settingsStatsBtnWrap = null;
 
+  const VERSION_AUTO_CHECK_MS = 30 * 60 * 1000;
+  const SVG_CUX_REFRESH =
+    '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.68"/><path d="M13.5 2.5v2.7h-2.7"/></svg>';
+  const SVG_CUX_SPINNER =
+    '<svg class="ag-cux-spin" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M8 2a6 6 0 1 0 6 6"/></svg>';
+  const SVG_CUX_UPGRADE =
+    '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12.5V3.5"/><path d="M4.2 7.2 8 3.4l3.8 3.8"/></svg>';
+
+  function formatCleanVersion(raw) {
+    const s = String(raw == null ? '' : raw)
+      .trim()
+      .replace(/^anti-claude-/i, '')
+      .replace(/^v/i, '');
+    return s && s !== 'core' ? s : '3.1.20';
+  }
+
+  function isSemverNewer(latest, current) {
+    const pa = formatCleanVersion(latest).split('.').map((n) => parseInt(n, 10) || 0);
+    const pb = formatCleanVersion(current).split('.').map((n) => parseInt(n, 10) || 0);
+    for (let i = 0; i < Math.max(pa.length, pb.length, 3); i++) {
+      const diff = (pa[i] || 0) - (pb[i] || 0);
+      if (diff !== 0) return diff > 0;
+    }
+    return false;
+  }
+
+  const versionUiState = {
+    currentVersion: formatCleanVersion(typeof ctx !== 'undefined' && ctx ? ctx.version : ''),
+    currentHead: '',
+    branch: '',
+    isGitRepo: true,
+    isDirty: false,
+    diverged: false,
+    hasUpdate: false,
+    canUpgrade: true,
+    blockReason: '',
+    latestVersion: '',
+    latestHead: '',
+    latestSubject: '',
+    behindCount: 0,
+    checkedAt: 0,
+    phase: 'idle',
+    errorMsg: '',
+    flash: null,
+    autoCheckedAt: 0
+  };
+  let versionCheckInFlight = false;
+  const LU = (zh, en) => (SAVED_FEAT.i18n ? zh : en);
+
+  function buildSettingsNavBtnHtml() {
+    const label = masterEnabled ? L('界面增强', 'UI Enhancements') : 'Anti-Claude';
+    return `<span class="truncate">${label}</span><span class="ag-cux-nav-dot" data-ag-cux-nav-dot aria-hidden="true"></span>`;
+  }
+
+  function syncSettingsNavUpdateDot() {
+    if (!settingsNavBtn) return;
+    if (versionUiState.hasUpdate) settingsNavBtn.setAttribute('data-has-update', 'true');
+    else settingsNavBtn.removeAttribute('data-has-update');
+  }
+
+  function localizeUpdateError(code, rolledBack = false) {
+    const raw = String(code || '').trim();
+    if (raw === 'not_git_checkout') {
+      return LU(
+        '当前不是 Git 克隆目录，无法一键热升级，请使用 git clone 安装。',
+        'Not a Git checkout; clone the repository to enable one-click hot upgrades.'
+      );
+    }
+    if (raw === 'dirty_working_tree') {
+      return LU(
+        '本地仓库存在未提交改动，已跳过覆盖以保护本地代码（请先 commit 或 stash）。',
+        'Local repository has uncommitted changes; commit or stash them before upgrading.'
+      );
+    }
+    if (raw === 'detached_head') {
+      return LU(
+        '当前仓库处于游离 HEAD 状态，请先切回主分支后再升级。',
+        'Repository is on a detached HEAD; switch back to a branch before upgrading.'
+      );
+    }
+    if (raw === 'branch_diverged') {
+      return LU(
+        '本地分支与远端已分叉，无法快进升级，请先手动合并后再试。',
+        'Local branch has diverged from remote; merge or rebase manually first.'
+      );
+    }
+    if (raw === 'not_installed') {
+      return LU(
+        '未检测到安装状态，请先运行 node install.mjs install。',
+        'Installation state not found; run node install.mjs install first.'
+      );
+    }
+    if (raw === 'validation_failed') {
+      return rolledBack
+        ? LU('拉取的新版本语法校验未通过，已自动回滚至原健康版本。', 'Pulled update failed validation and was rolled back safely.')
+        : LU('拉取的新版本校验未通过，请检查本地仓库状态。', 'Pulled update failed validation; inspect the local repository.');
+    }
+    if (raw === 'rpc_unavailable' || raw === 'rpc_timeout') {
+      return LU(
+        '无法连接本地 Anti-Claude 守护进程，请确认后台服务正在运行。',
+        'Could not reach the local Anti-Claude daemon; ensure the background service is running.'
+      );
+    }
+    return raw ? raw.slice(0, 140) : LU('检查或升级失败，请检查网络连接后重试。', 'Update failed; check your network connection and retry.');
+  }
+
+  function renderUpdateCardInnerHtml() {
+    const st = versionUiState;
+    const activeFlash = st.flash && Date.now() - st.flash.ts < 20000 ? st.flash : null;
+    const effectivePhase =
+      st.phase === 'upgrading' || st.phase === 'checking'
+        ? st.phase
+        : activeFlash && !st.hasUpdate
+          ? 'upgraded'
+          : st.phase;
+
+    let badgeTone = 'muted';
+    let badgeText = LU('本地版本', 'Installed');
+    let descText = LU(
+      '保留全部本地自定义配置，拉取更新后在当前窗口免重启即时热生效。',
+      'Preserves all local customizations and hot-reloads live in this window without restarting.'
+    );
+
+    if (effectivePhase === 'upgrading') {
+      badgeTone = 'update';
+      badgeText = LU('正在热升级…', 'Upgrading…');
+      descText = LU(
+        '正在拉取远端更新、校验语法并三路合并本地配置，完成后将自动热重载…',
+        'Pulling remote updates, validating syntax, and merging local configuration…'
+      );
+    } else if (effectivePhase === 'checking') {
+      badgeTone = 'muted';
+      badgeText = LU('正在检查…', 'Checking…');
+      descText = LU('正在检查远端 package.json 最新版本号…', 'Checking remote package.json for a newer version…');
+    } else if (effectivePhase === 'upgraded' && activeFlash) {
+      badgeTone = 'ok';
+      if (activeFlash.alreadyLatest) {
+        badgeText = LU('已是最新', 'Up to date');
+        descText = LU('当前已是最新版本，本地配置已完成校验同步。', 'Already on the latest version; local configuration verified.');
+      } else {
+        badgeText = LU(`✓ 已热更新至 v${activeFlash.toVersion}`, `✓ Live updated to v${activeFlash.toVersion}`);
+        descText =
+          activeFlash.conflicts && activeFlash.conflicts.length > 0
+            ? LU(
+                '新版本已免重启热生效；您的本地自定义修改已保留（新版模板存于 incoming/）。',
+                'Hot-reloaded live; your local edits were preserved (upstream templates saved in incoming/).'
+              )
+            : LU('新版本已在当前窗口免重启热生效，无需重启客户端。', 'New version is live in this window without restarting Antigravity.');
+      }
+    } else if (effectivePhase === 'error') {
+      badgeTone = 'warn';
+      badgeText = LU('更新提示', 'Update notice');
+      descText = st.errorMsg || localizeUpdateError('');
+    } else if (st.hasUpdate) {
+      badgeTone = 'update';
+      badgeText = LU(`新版本 v${st.latestVersion}`, `v${st.latestVersion} available`);
+      if (!st.canUpgrade) {
+        descText = localizeUpdateError(st.blockReason || 'not_git_checkout');
+      } else if (st.latestSubject) {
+        descText = LU(
+          `最新更新：${st.latestSubject} · 点击一键拉取并免重启热生效`,
+          `Latest: ${st.latestSubject} · One-click pull & live hot-reload`
+        );
+      } else {
+        descText = LU(
+          '发现远端新版本，点击立即升级可保留本地配置并免重启热生效。',
+          'A newer version is available. Click Upgrade Now to preserve local edits and hot-reload live.'
+        );
+      }
+    } else if (effectivePhase === 'up_to_date') {
+      badgeTone = 'ok';
+      badgeText = LU('已是最新', 'Up to date');
+      if (!st.isGitRepo) {
+        descText = LU(
+          '当前为非 Git 安装目录（暂不支持一键热升级）；建议通过 git clone 安装。',
+          'Installed without Git (one-click hot upgrade unavailable); clone the repo to enable it.'
+        );
+      } else if (st.isDirty) {
+        descText = LU(
+          '当前版本已同步，检测到本地仓库有未提交改动（升级前请先 commit 或 stash）。',
+          'Synced with remote; local repo has uncommitted changes (commit or stash before upgrading).'
+        );
+      } else {
+        descText = LU(
+          '当前运行版本与远端同步，升级保留本地配置并免重启热生效。',
+          'Running the latest version; future updates preserve local settings and hot-reload live.'
+        );
+      }
+    }
+
+    const headPillHtml = st.currentHead
+      ? `<span class="ag-cux-commit-pill" data-ag-cux-cur-head>${escapeHtml(st.currentHead)}</span>`
+      : '';
+
+    let actionsHtml = '';
+    if (effectivePhase === 'upgrading') {
+      actionsHtml = `<button type="button" class="ag-cux-btn" data-variant="primary" data-ag-cux-action="upgrade" disabled>${SVG_CUX_SPINNER}<span>${LU('升级中…', 'Upgrading…')}</span></button>`;
+    } else if (st.hasUpdate && st.canUpgrade) {
+      actionsHtml = `
+        <button type="button" class="ag-cux-btn" data-ag-cux-action="check-update" title="${escapeHtml(LU('重新检查更新', 'Recheck for updates'))}">${SVG_CUX_REFRESH}<span>${LU('重新检查', 'Recheck')}</span></button>
+        <button type="button" class="ag-cux-btn" data-variant="primary" data-ag-cux-action="upgrade">${SVG_CUX_UPGRADE}<span>${LU('立即升级', 'Upgrade Now')}</span></button>
+      `;
+    } else {
+      const checking = effectivePhase === 'checking';
+      actionsHtml = `<button type="button" class="ag-cux-btn" data-ag-cux-action="check-update"${checking ? ' disabled' : ''}>${
+        checking ? SVG_CUX_SPINNER : SVG_CUX_REFRESH
+      }<span>${checking ? LU('检查中…', 'Checking…') : LU('检查更新', 'Check for Updates')}</span></button>`;
+    }
+
+    return `
+      <div class="ag-cux-settings-row ag-cux-update-row">
+        <div style="min-width:0;flex:1">
+          <div class="ag-cux-update-headline">
+            <span class="ag-cux-settings-title">Anti-Claude</span>
+            <span class="ag-cux-ver-mono" data-ag-cux-cur-ver>v${escapeHtml(st.currentVersion)}</span>
+            ${headPillHtml}
+            <span class="ag-cux-status-badge" data-ag-cux-status-badge data-tone="${badgeTone}">${escapeHtml(badgeText)}</span>
+          </div>
+          <div class="ag-cux-settings-desc" data-ag-cux-update-desc>${escapeHtml(descText)}</div>
+        </div>
+        <div class="ag-cux-update-actions">${actionsHtml}</div>
+      </div>
+    `;
+  }
+
+  function bindUpdateCardEvents(cardEl) {
+    if (!cardEl) return;
+    const checkBtn = cardEl.querySelector('[data-ag-cux-action="check-update"]');
+    if (checkBtn) {
+      checkBtn.addEventListener('click', () => {
+        refreshVersionStatus({ fetchRemote: true, userInitiated: true });
+      });
+    }
+    const upgradeBtn = cardEl.querySelector('[data-ag-cux-action="upgrade"]');
+    if (upgradeBtn) {
+      upgradeBtn.addEventListener('click', () => {
+        runOneClickUpgrade();
+      });
+    }
+  }
+
+  function syncUpdateCardDom() {
+    if (!settingsPanelEl) return;
+    const verPill = settingsPanelEl.querySelector('[data-ag-cux-ver-pill]');
+    if (verPill) verPill.textContent = `v${versionUiState.currentVersion}`;
+    const cardEl = settingsPanelEl.querySelector('[data-ag-cux-update-card]');
+    if (!cardEl) return;
+    cardEl.setAttribute('data-phase', versionUiState.phase);
+    cardEl.innerHTML = renderUpdateCardInnerHtml();
+    bindUpdateCardEvents(cardEl);
+  }
+
+  async function refreshVersionStatus({ fetchRemote = false, userInitiated = false } = {}) {
+    if (disposed || typeof window.__agProjectCall !== 'function') return null;
+    if (versionUiState.phase === 'upgrading') return null;
+    if (fetchRemote && versionCheckInFlight && !userInitiated) return null;
+    if (userInitiated) {
+      versionUiState.phase = 'checking';
+      versionUiState.errorMsg = '';
+      syncUpdateCardDom();
+    }
+    if (fetchRemote) versionCheckInFlight = true;
+    try {
+      const res = await window.__agProjectCall('getVersionStatus', { fetchRemote }, fetchRemote ? 20000 : 6000);
+      if (disposed) return null;
+      if (res && res.ok) {
+        const nextCurrent = res.currentVersion ? formatCleanVersion(res.currentVersion) : versionUiState.currentVersion;
+        const nextLatest = res.latestVersion ? formatCleanVersion(res.latestVersion) : nextCurrent;
+        versionUiState.currentVersion = nextCurrent;
+        versionUiState.currentHead = String(res.currentHead || '');
+        versionUiState.branch = String(res.branch || '');
+        versionUiState.isGitRepo = res.isGitRepo !== false;
+        versionUiState.isDirty = Boolean(res.isDirty);
+        versionUiState.diverged = Boolean(res.diverged);
+        versionUiState.latestVersion = nextLatest;
+        versionUiState.hasUpdate = Boolean(res.hasUpdate) && isSemverNewer(nextLatest, nextCurrent);
+        versionUiState.canUpgrade = res.canUpgrade !== false;
+        versionUiState.blockReason = String(res.blockReason || '');
+        versionUiState.latestHead = String(res.latestHead || '');
+        versionUiState.latestSubject = String(res.latestSubject || '');
+        versionUiState.behindCount = Number(res.behindCount) || 0;
+        versionUiState.checkedAt = Number(res.checkedAt) || versionUiState.checkedAt;
+        versionUiState.errorMsg = '';
+        if (versionUiState.hasUpdate) {
+          versionUiState.flash = null;
+          versionUiState.phase = 'update_available';
+        } else if (versionUiState.flash && Date.now() - versionUiState.flash.ts < 20000 && !userInitiated) {
+          versionUiState.phase = 'upgraded';
+        } else {
+          if (userInitiated) versionUiState.flash = null;
+          versionUiState.phase = 'up_to_date';
+        }
+        syncSettingsNavUpdateDot();
+        syncUpdateCardDom();
+        return res;
+      }
+      if (userInitiated) {
+        versionUiState.phase = 'error';
+        versionUiState.errorMsg = localizeUpdateError(res && res.error);
+        syncUpdateCardDom();
+      }
+      return res || null;
+    } catch (err) {
+      if (!disposed && userInitiated) {
+        versionUiState.phase = 'error';
+        versionUiState.errorMsg = localizeUpdateError(err && err.message);
+        syncUpdateCardDom();
+      }
+      return null;
+    } finally {
+      if (fetchRemote) versionCheckInFlight = false;
+    }
+  }
+
+  async function runOneClickUpgrade() {
+    if (disposed || versionUiState.phase === 'upgrading' || typeof window.__agProjectCall !== 'function') return;
+    versionUiState.phase = 'upgrading';
+    versionUiState.errorMsg = '';
+    versionUiState.flash = null;
+    syncUpdateCardDom();
+    try {
+      const res = await window.__agProjectCall('triggerAppUpgrade', {}, 95000);
+      if (disposed) return;
+      if (res && res.ok) {
+        const nextVer = formatCleanVersion(res.toVersion || versionUiState.currentVersion);
+        versionUiState.currentVersion = nextVer;
+        if (res.toHead) versionUiState.currentHead = String(res.toHead);
+        versionUiState.hasUpdate = false;
+        versionUiState.behindCount = 0;
+        versionUiState.latestVersion = nextVer;
+        versionUiState.latestHead = versionUiState.currentHead;
+        versionUiState.phase = 'upgraded';
+        versionUiState.flash = {
+          ts: Date.now(),
+          alreadyLatest: Boolean(res.alreadyLatest),
+          toVersion: nextVer,
+          toHead: versionUiState.currentHead,
+          conflicts: Array.isArray(res.conflicts) ? res.conflicts : []
+        };
+        syncSettingsNavUpdateDot();
+        syncUpdateCardDom();
+        flashSettingsSavedToast();
+      } else {
+        versionUiState.phase = 'error';
+        versionUiState.errorMsg = localizeUpdateError(res && res.error, Boolean(res && res.rolledBack));
+        syncUpdateCardDom();
+      }
+    } catch (err) {
+      if (!disposed) {
+        versionUiState.phase = 'error';
+        versionUiState.errorMsg = localizeUpdateError(err && err.message);
+        syncUpdateCardDom();
+      }
+    }
+  }
+
+  function ensureSettingsUpdateAutoCheck() {
+    if (disposed || typeof window.__agProjectCall !== 'function') return;
+    const now = Date.now();
+    const shouldTryRemote = now - versionUiState.autoCheckedAt > VERSION_AUTO_CHECK_MS;
+    refreshVersionStatus({ fetchRemote: false, userInitiated: false }).then((cached) => {
+      if (disposed || !shouldTryRemote) return;
+      versionUiState.autoCheckedAt = Date.now();
+      const cachedAt = Number(cached && cached.checkedAt) || 0;
+      if (!cachedAt || Date.now() - cachedAt > VERSION_AUTO_CHECK_MS) {
+        refreshVersionStatus({ fetchRemote: true, userInitiated: false });
+      }
+    });
+  }
+
   function renderSettingsPanelContent(panel) {
     if (!panel) return;
     const LP = (zh, en) => (SAVED_FEAT.i18n ? zh : en);
@@ -10544,13 +10914,19 @@
       <div class="ag-cux-settings-wrap" style="max-width:640px;margin:0 auto;padding:28px 32px 44px 32px;display:flex;flex-direction:column;gap:20px;">
         <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px">
           <div>
-            <h2 class="text-2xl m-0" style="color:var(--foreground);font-size:22px;font-weight:600;line-height:1.3;">${LP('界面增强', 'UI Enhancements')}</h2>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <h2 class="text-2xl m-0" style="color:var(--foreground);font-size:22px;font-weight:600;line-height:1.3;">${LP('界面增强', 'UI Enhancements')}</h2>
+              <span class="ag-cux-ver-pill" data-ag-cux-ver-pill>v${escapeHtml(versionUiState.currentVersion)}</span>
+            </div>
             <div class="ag-cux-settings-desc" style="margin-top:4px;font-size:13px;color:var(--muted-foreground);line-height:1.45;">${LP(
               '管理 Anti-Claude 语言、视觉、过程流与侧边栏效率模块，点击开关即时生效并跨重启自动记忆。',
               'Configure Anti-Claude language, layout, execution stream, and sidebar modules. Changes apply immediately and persist across restarts.'
             )}</div>
           </div>
           <span class="ag-cux-toast" data-ag-cux-toast data-visible="false" style="font-size:12px;color:var(--muted-foreground);white-space:nowrap;opacity:0;transition:opacity 160ms ease;">${LP('✓ 已保存并即时生效', '✓ Saved and applied')}</span>
+        </div>
+        <div class="ag-cux-settings-group ag-cux-update-card" data-ag-cux-update-card data-phase="${escapeHtml(versionUiState.phase)}">
+          ${renderUpdateCardInnerHtml()}
         </div>
         <div class="ag-cux-settings-group" data-ag-cux-master-card="1" style="border-radius:12px;border:1px solid var(--card-border, var(--border, rgba(128,128,128,0.22)));background:var(--card, transparent);overflow:hidden;">
           <div class="ag-cux-settings-row" style="display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 16px;">
@@ -10656,6 +11032,7 @@
         </div>
       </div>
     `;
+    bindUpdateCardEvents(panel.querySelector('[data-ag-cux-update-card]'));
     const masterSw = panel.querySelector('[data-ag-cux-master-switch="1"]');
     if (masterSw) {
       masterSw.addEventListener('click', () => {
@@ -10703,7 +11080,8 @@
     if (featKey === 'i18n') {
       applyUiI18nState(on);
       if (settingsNavBtn) {
-        settingsNavBtn.innerHTML = `<span class="truncate">${L('界面增强', 'UI Enhancements')}</span>`;
+        settingsNavBtn.innerHTML = buildSettingsNavBtnHtml();
+        syncSettingsNavUpdateDot();
       }
       if (settingsPanelEl && !settingsPanelEl.hidden) {
         renderSettingsPanelContent(settingsPanelEl);
@@ -10964,7 +11342,8 @@
         } catch {}
       }
       if (settingsNavBtn) {
-        settingsNavBtn.innerHTML = '<span class="truncate">Anti-Claude</span>';
+        settingsNavBtn.innerHTML = buildSettingsNavBtnHtml();
+        syncSettingsNavUpdateDot();
       }
       if (settingsPanelEl && !settingsPanelEl.hidden) {
         renderSettingsPanelContent(settingsPanelEl);
@@ -10988,7 +11367,8 @@
         syncSettingsStatsGroup(settingsSidebarRef);
       }
       if (settingsNavBtn) {
-        settingsNavBtn.innerHTML = `<span class="truncate">${L('界面增强', 'UI Enhancements')}</span>`;
+        settingsNavBtn.innerHTML = buildSettingsNavBtnHtml();
+        syncSettingsNavUpdateDot();
       }
       if (settingsPanelEl && !settingsPanelEl.hidden) {
         renderSettingsPanelContent(settingsPanelEl);
@@ -11201,6 +11581,7 @@
     settingsPanelEl.hidden = false;
     syncSettingsSwitchesUi();
     settingsRightRef.scrollTop = 0;
+    ensureSettingsUpdateAutoCheck();
   }
 
   const SVG_SETTINGS_CHEVRON =
@@ -11517,7 +11898,7 @@
     btn.type = 'button';
     btn.setAttribute('data-testid', 'settings-nav-item-ClaudeUX');
     btn.className = (anchorBtn.className || '').replace(/\bbg-sidebar-secondary\b/g, 'hover:bg-sidebar-muted');
-    btn.innerHTML = `<span class="truncate">${masterEnabled ? L('界面增强', 'UI Enhancements') : 'Anti-Claude'}</span>`;
+    btn.innerHTML = buildSettingsNavBtnHtml();
     btn.addEventListener('click', () => openClaudeUxSettingsPane());
     navWrap.appendChild(btn);
 
@@ -11527,7 +11908,30 @@
     sb.addEventListener('input', onSettingsSidebarInput, true);
     settingsNavWrap = navWrap;
     settingsNavBtn = btn;
+    syncSettingsNavUpdateDot();
     if (masterEnabled) syncSettingsStatsGroup(sb);
+
+    let reopenedPane = false;
+    const reopen = window.__ag_cux_hot_reopen;
+    if (reopen) {
+      try {
+        delete window.__ag_cux_hot_reopen;
+      } catch {
+        window.__ag_cux_hot_reopen = null;
+      }
+      if (Date.now() - Number(reopen.ts || 0) < 5000) {
+        if (reopen.flash && typeof reopen.flash === 'object') {
+          versionUiState.flash = reopen.flash;
+          versionUiState.phase = 'upgraded';
+        }
+        openClaudeUxSettingsPane();
+        reopenedPane = true;
+        if (settingsRightRef && typeof reopen.scrollTop === 'number') {
+          settingsRightRef.scrollTop = reopen.scrollTop;
+        }
+      }
+    }
+    if (!reopenedPane) ensureSettingsUpdateAutoCheck();
   }
 
   /* ==========================================================================
@@ -19029,6 +19433,19 @@
     }
     const floatToast = document.getElementById('ag-projects-float-toast');
     if (floatToast) floatToast.remove();
+    if (
+      window.__ag_hot_reloading &&
+      settingsPanelEl &&
+      !settingsPanelEl.hidden &&
+      settingsSidebarRef &&
+      settingsSidebarRef.isConnected
+    ) {
+      window.__ag_cux_hot_reopen = {
+        ts: Date.now(),
+        scrollTop: settingsRightRef ? settingsRightRef.scrollTop : 0,
+        flash: versionUiState.flash || null
+      };
+    }
     detachSettingsPanel();
     const ttEl = document.getElementById('ag-live-metrics-tooltip');
     if (ttEl) {

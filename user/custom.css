@@ -3748,6 +3748,225 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-seg-btn[aria-check
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.32) !important;
 }
 
+/* Version pill, update card & sidebar notification dot */
+button[data-testid="settings-nav-item-ClaudeUX"] {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 6px !important;
+}
+
+button[data-testid="settings-nav-item-ClaudeUX"] .ag-cux-nav-dot {
+  display: none !important;
+  width: 6.5px !important;
+  height: 6.5px !important;
+  border-radius: 999px !important;
+  flex-shrink: 0 !important;
+  background-color: #2F75C3 !important;
+  box-shadow: 0 0 0 2px rgba(47, 117, 195, 0.16) !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) button[data-testid="settings-nav-item-ClaudeUX"] .ag-cux-nav-dot {
+  background-color: #78A9FF !important;
+  box-shadow: 0 0 0 2px rgba(120, 169, 255, 0.18) !important;
+}
+
+button[data-testid="settings-nav-item-ClaudeUX"][data-has-update="true"] .ag-cux-nav-dot {
+  display: inline-block !important;
+}
+
+.ag-cux-ver-pill {
+  display: inline-flex !important;
+  align-items: center !important;
+  padding: 2px 8px !important;
+  border-radius: 999px !important;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace) !important;
+  font-size: 11.5px !important;
+  font-weight: 500 !important;
+  line-height: 1.4 !important;
+  font-variant-numeric: tabular-nums !important;
+}
+
+html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-ver-pill {
+  background-color: #F2F1EE !important;
+  color: #5C5B57 !important;
+  border: 1px solid rgba(31, 30, 29, 0.08) !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-cux-ver-pill {
+  background-color: rgba(255, 255, 255, 0.07) !important;
+  color: #B4B3AE !important;
+  border: 1px solid rgba(255, 255, 255, 0.10) !important;
+}
+
+.ag-cux-update-row {
+  align-items: center !important;
+  flex-wrap: wrap !important;
+}
+
+.ag-cux-update-headline {
+  display: flex !important;
+  align-items: center !important;
+  flex-wrap: wrap !important;
+  gap: 7px !important;
+}
+
+.ag-cux-ver-mono,
+.ag-cux-commit-pill {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace) !important;
+  font-variant-numeric: tabular-nums !important;
+  line-height: 1.35 !important;
+}
+
+.ag-cux-ver-mono {
+  font-size: 12.5px !important;
+  font-weight: 500 !important;
+  color: var(--muted-foreground, #73726C) !important;
+}
+
+.ag-cux-commit-pill {
+  font-size: 11px !important;
+  padding: 1px 6px !important;
+  border-radius: 5px !important;
+}
+
+html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-commit-pill {
+  background-color: #F4F3F0 !important;
+  color: #73726C !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-cux-commit-pill {
+  background-color: rgba(255, 255, 255, 0.07) !important;
+  color: #9A9994 !important;
+}
+
+.ag-cux-status-badge {
+  display: inline-flex !important;
+  align-items: center !important;
+  padding: 1.5px 7.5px !important;
+  border-radius: 999px !important;
+  font-size: 11.5px !important;
+  font-weight: 500 !important;
+  line-height: 1.4 !important;
+  white-space: nowrap !important;
+}
+
+html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-status-badge[data-tone="muted"] {
+  background-color: #F2F1EE !important;
+  color: #6B6A66 !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-cux-status-badge[data-tone="muted"] {
+  background-color: rgba(255, 255, 255, 0.08) !important;
+  color: #A6A5A0 !important;
+}
+
+html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-status-badge[data-tone="ok"] {
+  background-color: rgba(22, 163, 74, 0.10) !important;
+  color: #15803D !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-cux-status-badge[data-tone="ok"] {
+  background-color: rgba(74, 222, 128, 0.14) !important;
+  color: #6EE7B7 !important;
+}
+
+html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-status-badge[data-tone="update"] {
+  background-color: #EDF4FC !important;
+  color: #2563B0 !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-cux-status-badge[data-tone="update"] {
+  background-color: rgba(47, 117, 195, 0.22) !important;
+  color: #82B1FF !important;
+}
+
+html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-status-badge[data-tone="warn"] {
+  background-color: rgba(217, 119, 6, 0.12) !important;
+  color: #B45309 !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-cux-status-badge[data-tone="warn"] {
+  background-color: rgba(251, 191, 36, 0.16) !important;
+  color: #FCD34D !important;
+}
+
+.ag-cux-update-actions {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  flex-shrink: 0 !important;
+}
+
+.ag-cux-btn {
+  appearance: none !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 5px !important;
+  height: 30px !important;
+  padding: 0 12px !important;
+  border-radius: 8px !important;
+  font-family: var(--font-sans) !important;
+  font-size: 12.5px !important;
+  font-weight: 500 !important;
+  line-height: 1 !important;
+  white-space: nowrap !important;
+  cursor: pointer !important;
+  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease !important;
+}
+
+.ag-cux-btn:disabled {
+  opacity: 0.65 !important;
+  cursor: default !important;
+}
+
+html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-btn:not([data-variant="primary"]) {
+  background-color: #FFFFFF !important;
+  color: #191918 !important;
+  border: 1px solid rgba(31, 30, 29, 0.14) !important;
+  box-shadow: 0 1px 1.5px rgba(0, 0, 0, 0.03) !important;
+}
+
+html:not([data-ag-theme-mode="dark"]) body:not(.dark) .ag-cux-btn:not([data-variant="primary"]):hover:not(:disabled) {
+  background-color: #F6F5F2 !important;
+  border-color: rgba(31, 30, 29, 0.22) !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-cux-btn:not([data-variant="primary"]) {
+  background-color: rgba(255, 255, 255, 0.06) !important;
+  color: #ECECEA !important;
+  border: 1px solid rgba(255, 255, 255, 0.13) !important;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, body.dark) .ag-cux-btn:not([data-variant="primary"]):hover:not(:disabled) {
+  background-color: rgba(255, 255, 255, 0.11) !important;
+}
+
+.ag-cux-btn[data-variant="primary"] {
+  background-color: var(--primary, #2F75C3) !important;
+  color: #FFFFFF !important;
+  border: 1px solid transparent !important;
+  box-shadow: 0 1px 2px rgba(47, 117, 195, 0.22) !important;
+}
+
+.ag-cux-btn[data-variant="primary"]:hover:not(:disabled) {
+  filter: brightness(1.06) !important;
+}
+
+@keyframes agCuxSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.ag-cux-spin {
+  animation: agCuxSpin 850ms linear infinite !important;
+}
+
 
 /* ============================================================================
  * 10. Claude-Style Projects Workspace & Pure-Local Context Modal

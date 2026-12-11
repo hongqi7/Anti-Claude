@@ -51,6 +51,8 @@ const STATE_FILE = path.join(STATE_DIR, 'install-state.json');
 const PID_FILE = path.join(STATE_DIR, 'daemon.pid');
 const PROJECTS_REGISTRY_FILE = path.join(STATE_DIR, 'projects-registry.json');
 const UI_PREFS_FILE = path.join(STATE_DIR, 'ui-prefs.json');
+const UPGRADE_STATUS_FILE = path.join(STATE_DIR, 'upgrade-status.json');
+const UPDATE_CHECK_CACHE_FILE = path.join(STATE_DIR, 'update-check.json');
 const BACKUP_DIR = path.join(STATE_DIR, 'backup');
 const BASE_DIR = path.join(STATE_DIR, 'base');
 const INCOMING_DIR = path.join(STATE_DIR, 'incoming');
@@ -823,11 +825,57 @@ export function pullSelfRepoIfGit(repoDir = __dirname) {
     if (dirty) return { pulled: false, reason: 'dirty_worktree' };
     const headShort = () => execFileSync('git', ['-C', repoDir, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim();
     const headFull = () => execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const localVersion = String(readJsonSafe(path.join(repoDir, 'package.json'), {})?.version || '0.0.0').trim() || '0.0.0';
     const beforeHead = headShort();
     const beforeFullHead = headFull();
-    execFileSync('git', ['-C', repoDir, 'pull', '--ff-only', '--quiet'], { stdio: 'pipe', timeout: 20000 });
+    let branch = 'main';
+    try {
+      branch = execFileSync('git', ['-C', repoDir, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || 'main';
+    } catch {}
+    execFileSync('git', ['-C', repoDir, 'fetch', '--quiet', 'origin'], { stdio: 'pipe', timeout: 20000 });
+    let upstreamRef = '';
+    for (const candidate of ['@{u}', `origin/${branch}`, 'origin/main']) {
+      try {
+        const verified = execFileSync('git', ['-C', repoDir, 'rev-parse', '--verify', '--quiet', candidate], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore']
+        }).trim();
+        if (verified) {
+          upstreamRef = candidate;
+          break;
+        }
+      } catch {}
+    }
+    if (!upstreamRef) {
+      return { pulled: false, reason: 'no_upstream', localVersion, beforeHead, beforeFullHead, afterHead: beforeHead };
+    }
+    let remoteVersion = localVersion;
+    try {
+      const remotePkgRaw = execFileSync('git', ['-C', repoDir, 'show', `${upstreamRef}:package.json`], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 5000
+      });
+      const parsed = JSON.parse(remotePkgRaw);
+      if (parsed && typeof parsed.version === 'string' && parsed.version.trim()) {
+        remoteVersion = parsed.version.trim();
+      }
+    } catch {}
+    if (compareSemver(remoteVersion, localVersion) <= 0) {
+      return {
+        pulled: true,
+        updated: false,
+        skippedReason: 'version_not_newer',
+        localVersion,
+        remoteVersion,
+        beforeHead,
+        beforeFullHead,
+        afterHead: beforeHead
+      };
+    }
+    execFileSync('git', ['-C', repoDir, 'merge', '--ff-only', '--quiet', upstreamRef], { stdio: 'pipe', timeout: 20000 });
     const afterHead = headShort();
-    return { pulled: true, updated: beforeHead !== afterHead, beforeHead, beforeFullHead, afterHead };
+    return { pulled: true, updated: beforeHead !== afterHead, localVersion, remoteVersion, beforeHead, beforeFullHead, afterHead };
   } catch (err) {
     return { pulled: false, error: String(err?.stderr || err?.message || err).split('\n')[0] };
   }
@@ -2265,8 +2313,33 @@ async function cmdInstall(flags) {
 async function cmdSyncUpgrade(flags) {
   const force = flags.has('--force');
   const afterPull = flags.has('--after-pull');
+  const skipDaemonRestart = flags.has('--skip-daemon-restart');
+  const uiUpgrade = flags.has('--ui-upgrade');
+  const readSelfRepoMeta = () => {
+    const version = String(readJsonSafe(path.join(__dirname, 'package.json'), {})?.version || '0.0.0');
+    let head = '';
+    if (fs.existsSync(path.join(__dirname, '.git'))) {
+      try {
+        head = execFileSync('git', ['-C', __dirname, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      } catch {}
+    }
+    return { version, head };
+  };
+  const prevUiStatus = uiUpgrade ? readJsonSafe(UPGRADE_STATUS_FILE, null) : null;
+  const beforeMeta = readSelfRepoMeta();
   const state = loadState();
-  if (!state) return finalize({ noop: true, reason: 'not_installed' });
+  if (!state) {
+    if (uiUpgrade) {
+      writeJsonAtomic(UPGRADE_STATUS_FILE, {
+        state: 'failed',
+        finishedAt: Date.now(),
+        fromVersion: beforeMeta.version,
+        fromHead: beforeMeta.head,
+        error: 'not_installed'
+      });
+    }
+    return finalize({ noop: true, reason: 'not_installed' });
+  }
 
   const isDesktop = state.options?.desktop !== false;
   const fp = isDesktop ? getAntigravityAppFingerprint() : { version: 'none', sig: 'cli-only', changedAtMs: 0 };
@@ -2276,19 +2349,54 @@ async function cmdSyncUpgrade(flags) {
   const warnings = [];
   const appChanged = isDesktop && state.sync?.appSig !== fp.sig;
   const now = Date.now();
+  if (uiUpgrade && !afterPull) {
+    writeJsonAtomic(UPGRADE_STATUS_FILE, {
+      state: 'running',
+      pid: process.pid,
+      startedAt: now,
+      fromVersion: beforeMeta.version,
+      fromHead: beforeMeta.head
+    });
+  }
 
   let selfPull = { skipped: true };
   if (!afterPull && !NO_NETWORK && shouldCheckRemote(state.sync, { now, force, appChanged })) {
     state.sync = Object.assign({}, state.sync, { lastRemoteCheckAt: now });
     selfPull = pullSelfRepoIfGit();
-    if (selfPull.error) warnings.push(`self pull: ${selfPull.error}`);
+    const pullErr = selfPull.error || (!selfPull.pulled && selfPull.reason ? (selfPull.reason === 'dirty_worktree' ? 'dirty_working_tree' : selfPull.reason) : '');
+    if (pullErr) {
+      if (uiUpgrade) {
+        state.sync.lastRemoteCheckOk = false;
+        saveState(state);
+        writeJsonAtomic(UPGRADE_STATUS_FILE, {
+          state: 'failed',
+          finishedAt: Date.now(),
+          fromVersion: beforeMeta.version,
+          fromHead: beforeMeta.head,
+          error: pullErr
+        });
+        return finalize({ selfPull, reason: pullErr }, { critical: [`self pull failed: ${pullErr}`] });
+      }
+      if (selfPull.error) warnings.push(`self pull: ${selfPull.error}`);
+    }
     if (selfPull.updated) {
       const v = validateSourceRoot();
       if (!v.ok) {
         const rolledBack = rollbackSelfRepo(selfPull.beforeFullHead);
         saveState(state);
+        if (uiUpgrade) {
+          writeJsonAtomic(UPGRADE_STATUS_FILE, {
+            state: 'failed',
+            finishedAt: Date.now(),
+            fromVersion: beforeMeta.version,
+            fromHead: beforeMeta.head,
+            rolledBack,
+            error: 'validation_failed',
+            problems: v.problems
+          });
+        }
         return finalize(
-          { selfPull, rolledBack, validation: v },
+          { reason: 'validation_failed', selfPull, rolledBack, validation: v },
           {
             critical: [
               rolledBack
@@ -2314,7 +2422,17 @@ async function cmdSyncUpgrade(flags) {
   const validation = validateSourceRoot();
   if (!validation.ok) {
     saveState(state);
-    return finalize({ validation }, { critical: ['source validation failed; live files left untouched'] });
+    if (uiUpgrade) {
+      writeJsonAtomic(UPGRADE_STATUS_FILE, {
+        state: 'failed',
+        finishedAt: Date.now(),
+        fromVersion: prevUiStatus?.fromVersion || beforeMeta.version,
+        fromHead: prevUiStatus?.fromHead || beforeMeta.head,
+        error: 'validation_failed',
+        problems: validation.problems
+      });
+    }
+    return finalize({ reason: 'validation_failed', validation }, { critical: ['source validation failed; live files left untouched'] });
   }
 
   let cliLayer = { skipped: 'disabled_by_option' };
@@ -2333,6 +2451,20 @@ async function cmdSyncUpgrade(flags) {
     saveState(state);
     const summary = `sync-upgrade | mode=cli-only | agyCli=${antigravityCli.version || 'unknown'} | remoteChecked=${!selfPull.skipped} | cliScript=${cliLayer.script || 'skipped'}`;
     appendSyncLog(summary);
+    if (uiUpgrade) {
+      const afterMeta = readSelfRepoMeta();
+      writeJsonAtomic(UPGRADE_STATUS_FILE, {
+        state: 'succeeded',
+        finishedAt: Date.now(),
+        fromVersion: prevUiStatus?.fromVersion || beforeMeta.version,
+        fromHead: prevUiStatus?.fromHead || beforeMeta.head,
+        toVersion: afterMeta.version,
+        toHead: afterMeta.head,
+        updated: 0,
+        conflicts: [],
+        summary
+      });
+    }
     return finalize({ mode: 'cli-only', summary, selfPull, cliLayer, ruleStatus }, { warnings });
   }
 
@@ -2340,7 +2472,7 @@ async function cmdSyncUpgrade(flags) {
   const layer = installUserLayer(state, { overwriteLocal: flags.has('--overwrite-local') });
   if (layer.conflicts.length) warnings.push(`local edits kept, new versions in ${INCOMING_DIR}: ${layer.conflicts.join(', ')}`);
 
-  const coreDaemon = ensureCoreDaemon();
+  const coreDaemon = skipDaemonRestart ? { ok: true, skipped: 'skip_daemon_restart' } : ensureCoreDaemon();
   if (!coreDaemon.ok) warnings.push(`core daemon: ${coreDaemon.reason}`);
   else if (coreDaemon.fallbackDetached) {
     warnings.push(`core daemon fell back to detached process (no launchd KeepAlive): ${coreDaemon.launchctlNote || 'launchctl failed'}`);
@@ -2354,9 +2486,9 @@ async function cmdSyncUpgrade(flags) {
     enableMacAutoUpdateAgent();
   }
 
-  let verify = { skipped: true };
+  let verify = { skipped: skipDaemonRestart ? 'skip_daemon_restart' : true };
   const changed = layer.created.length + layer.updated.length + layer.merged.length > 0;
-  if (force || appChanged || afterPull || changed || legacyMigration.removedDir) {
+  if (!skipDaemonRestart && (force || appChanged || afterPull || changed || legacyMigration.removedDir)) {
     verify = runLiveVerify();
     if (!verify.ok) warnings.push(`live verify: ${verify.reason}`);
   }
@@ -2365,6 +2497,20 @@ async function cmdSyncUpgrade(flags) {
   saveState(state);
   const summary = `sync-upgrade | agy=${fp.version} | appChanged=${appChanged} | remoteChecked=${!selfPull.skipped} | updated=${layer.updated.length + layer.merged.length} | conflicts=${layer.conflicts.length}`;
   appendSyncLog(summary);
+  if (uiUpgrade) {
+    const afterMeta = readSelfRepoMeta();
+    writeJsonAtomic(UPGRADE_STATUS_FILE, {
+      state: 'succeeded',
+      finishedAt: Date.now(),
+      fromVersion: prevUiStatus?.fromVersion || beforeMeta.version,
+      fromHead: prevUiStatus?.fromHead || beforeMeta.head,
+      toVersion: afterMeta.version,
+      toHead: afterMeta.head,
+      updated: layer.updated.length + layer.merged.length,
+      conflicts: layer.conflicts,
+      summary
+    });
+  }
   return finalize({ summary, selfPull, legacyMigration, userLayer: layer, cliLayer, coreDaemon, stepUnlock, ruleStatus, verify }, { warnings });
 }
 
@@ -2400,6 +2546,8 @@ async function cmdUninstall() {
     PID_FILE,
     PROJECTS_REGISTRY_FILE,
     UI_PREFS_FILE,
+    UPGRADE_STATUS_FILE,
+    UPDATE_CHECK_CACHE_FILE,
     BACKUP_DIR,
     BASE_DIR,
     INCOMING_DIR,

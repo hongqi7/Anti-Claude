@@ -143,6 +143,10 @@
   const RPC_SESSION_ID = typeof boot.rpcSessionId === 'string' ? boot.rpcSessionId : '';
 
   /* Run previous cleanup callbacks before hot-reloading or tearing down */
+  const isHotReloading = Boolean(
+    ENABLED && !IS_SWARM_PLUGIN_FRAME && Array.isArray(window.__ag_cleanup_fns) && window.__ag_cleanup_fns.length > 0
+  );
+  if (isHotReloading) window.__ag_hot_reloading = true;
   if (Array.isArray(window.__ag_cleanup_fns) && window.__ag_cleanup_fns.length > 0) {
     const prevCleanups = window.__ag_cleanup_fns.splice(0, window.__ag_cleanup_fns.length);
     for (let i = 0; i < prevCleanups.length; i++) {
@@ -1010,12 +1014,22 @@
     }
   };
 
-  if (MODULES.customJs && boot.customJs && typeof boot.customJs === 'string' && boot.customJs.trim()) {
-    try {
-      const fn = new Function('ctx', 'boot', boot.customJs);
-      fn(window.__AG_PATCH_CTX__, window.__AG_PATCH_CTX__);
-    } catch (err) {
-      console.error('[Anti-Claude] Error in user/custom.js:', err);
+  try {
+    if (MODULES.customJs && boot.customJs && typeof boot.customJs === 'string' && boot.customJs.trim()) {
+      try {
+        const fn = new Function('ctx', 'boot', boot.customJs);
+        fn(window.__AG_PATCH_CTX__, window.__AG_PATCH_CTX__);
+      } catch (err) {
+        console.error('[Anti-Claude] Error in user/custom.js:', err);
+      }
+    }
+  } finally {
+    if (isHotReloading) {
+      try {
+        delete window.__ag_hot_reloading;
+      } catch {
+        window.__ag_hot_reloading = false;
+      }
     }
   }
   if (!IS_SWARM_PLUGIN_FRAME) {

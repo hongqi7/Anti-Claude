@@ -49,6 +49,9 @@ const USER_DIR = path.resolve(
 );
 const PID_FILE = path.join(STATE_DIR, 'daemon.pid');
 const UI_PREFS_FILE = path.join(STATE_DIR, 'ui-prefs.json');
+const UPGRADE_STATUS_FILE = path.join(STATE_DIR, 'upgrade-status.json');
+const UPDATE_CHECK_CACHE_FILE = path.join(STATE_DIR, 'update-check.json');
+const DAEMON_LABEL = 'com.antigravity.anti-claude.daemon';
 const BASE_CONFIG_FILE = path.join(STATE_DIR, 'base', 'config.json');
 const CORE_BASE_CSS_FILE = path.join(__dirname, 'base.css');
 const CORE_I18N_FILE = path.join(__dirname, 'i18n.json');
@@ -4448,6 +4451,536 @@ function getSafePluginDocRoots(configDir = path.join(HOME, '.gemini', 'config'))
   return roots;
 }
 
+/* -------------------------------------------------------------------------- */
+/* 4.6 Self-Version Inspection, Update Check & Live Hot-Upgrade Engine        */
+/* -------------------------------------------------------------------------- */
+
+function compareSemverStrings(a, b) {
+  const pa = String(a || '').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length, 3); i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+function execGitDetailedAsync(absDir, args, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    execFile(
+      'git',
+      ['-C', absDir, ...args],
+      { timeout: timeoutMs, maxBuffer: 512 * 1024, encoding: 'utf8' },
+      (err, stdout, stderr) => {
+        if (err) {
+          const msg = String(stderr || err.message || err).trim().split(/\r?\n/)[0] || 'git_error';
+          resolve({ ok: false, stdout: String(stdout || ''), error: msg });
+        } else {
+          resolve({ ok: true, stdout: String(stdout || ''), error: '' });
+        }
+      }
+    );
+  });
+}
+
+function sha256FileSafe(filePath) {
+  try {
+    return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+  } catch {
+    return '';
+  }
+}
+
+function parseTrailingJsonFromOutput(raw) {
+  const s = String(raw || '');
+  const starts = s.startsWith('{') ? [0] : [];
+  for (let i = s.indexOf('\n{'); i !== -1; i = s.indexOf('\n{', i + 1)) starts.push(i + 1);
+  for (let j = starts.length - 1; j >= 0; j--) {
+    try {
+      return JSON.parse(s.slice(starts[j]).trim());
+    } catch {}
+  }
+  return null;
+}
+
+function isSupervisedByServiceManager() {
+  if (process.platform === 'darwin') {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
+    try {
+      const out = execFileSync('launchctl', ['print', `gui/${uid}/${DAEMON_LABEL}`], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 2000
+      });
+      let realSelf = __filename;
+      try {
+        realSelf = fs.realpathSync(__filename);
+      } catch {}
+      const matchesSelf = out.includes(__filename) || out.includes(realSelf);
+      const isDisabled = /\bstate\s*=\s*disabled\b/i.test(out);
+      return Boolean(matchesSelf && !isDisabled);
+    } catch {
+      return false;
+    }
+  }
+  if (process.platform === 'linux') {
+    try {
+      execFileSync('systemctl', ['--user', 'is-active', '--quiet', 'anti-claude-daemon.service'], { stdio: 'ignore', timeout: 2000 });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function scheduleSelfDaemonRestart() {
+  if (RUN_ONCE || process.env.ANTI_CLAUDE_NO_DAEMON_RESTART === '1') return;
+  setTimeout(() => {
+    try {
+      removeOwnPidFile();
+      if (!isSupervisedByServiceManager()) {
+        const child = spawn(process.execPath, [__filename, '--user-dir', USER_DIR], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true
+        });
+        child.unref();
+      }
+    } catch {}
+    process.exit(0);
+  }, 450);
+}
+
+let remoteCheckInFlight = null;
+let upgradeInFlightPromise = null;
+
+async function inspectRepoUpdateStatusImpl({
+  repoRoot = REPO_ROOT,
+  stateDir = STATE_DIR,
+  fetchRemote = false,
+  allowNetwork = process.env.ANTI_CLAUDE_NO_NETWORK !== '1'
+} = {}) {
+  const pkgPath = path.join(repoRoot, 'package.json');
+  const pkg = readJsonOrFallback(pkgPath, {});
+  const currentVersion = String(pkg?.version || '0.0.0').trim() || '0.0.0';
+  const isGitRepo = fs.existsSync(path.join(repoRoot, '.git'));
+  const cacheFile = path.join(stateDir, 'update-check.json');
+  const statusFile = path.join(stateDir, 'upgrade-status.json');
+  const cached = readJsonOrFallback(cacheFile, null);
+  const lastUpgrade = readJsonOrFallback(statusFile, null);
+
+  if (isGitRepo) {
+    const [headOut, branchOut, dirtyOut] = await Promise.all([
+      execGitAsync(repoRoot, ['rev-parse', '--short', 'HEAD'], 2000),
+      execGitAsync(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD'], 2000),
+      execGitAsync(repoRoot, ['status', '--porcelain', '--untracked-files=no'], 2000)
+    ]);
+    const currentHead = String(headOut || '').trim();
+    const branch = String(branchOut || '').trim() || 'main';
+    const isDirty = Boolean(dirtyOut && dirtyOut.trim().length > 0);
+
+    if (fetchRemote && allowNetwork) {
+      const fetchRes = await execGitDetailedAsync(repoRoot, ['fetch', '--quiet', 'origin'], 15000);
+      if (!fetchRes.ok) {
+        return {
+          ok: false,
+          error: fetchRes.error || 'fetch_failed',
+          currentVersion,
+          currentHead,
+          branch,
+          isGitRepo: true,
+          isDirty,
+          diverged: false,
+          hasUpdate: false,
+          canUpgrade: !isDirty,
+          blockReason: isDirty ? 'dirty_working_tree' : '',
+          latestVersion: cached?.latestVersion || currentVersion,
+          latestHead: cached?.latestHead || currentHead,
+          latestSubject: cached?.latestSubject || '',
+          behindCount: Number(cached?.behindCount) || 0,
+          aheadCount: Number(cached?.aheadCount) || 0,
+          checkedAt: Number(cached?.checkedAt) || 0,
+          lastUpgrade
+        };
+      }
+    }
+
+    let upstreamRef = '';
+    for (const candidate of ['@{u}', `origin/${branch}`, 'origin/main']) {
+      const ok = await execGitAsync(repoRoot, ['rev-parse', '--verify', '--quiet', candidate], 1500);
+      if (ok && ok.trim()) {
+        upstreamRef = candidate;
+        break;
+      }
+    }
+
+    let aheadCount = 0;
+    let behindCount = 0;
+    let latestVersion = currentVersion;
+    let latestHead = currentHead;
+    let latestSubject = '';
+
+    if (upstreamRef) {
+      const [countsOut, remotePkgOut, upstreamHeadOut, pkgLogOut] = await Promise.all([
+        execGitAsync(repoRoot, ['rev-list', '--left-right', '--count', `HEAD...${upstreamRef}`], 2000),
+        execGitAsync(repoRoot, ['show', `${upstreamRef}:package.json`], 2000),
+        execGitAsync(repoRoot, ['rev-parse', '--short', upstreamRef], 1500),
+        execGitAsync(repoRoot, ['log', '-1', '--format=%s', upstreamRef, '--', 'package.json'], 2000)
+      ]);
+      if (countsOut) {
+        const parts = countsOut.trim().split(/\s+/);
+        aheadCount = parseInt(parts[0], 10) || 0;
+        behindCount = parseInt(parts[1], 10) || 0;
+      }
+      if (remotePkgOut) {
+        try {
+          const parsedRemote = JSON.parse(remotePkgOut);
+          if (parsedRemote && typeof parsedRemote.version === 'string' && parsedRemote.version.trim()) {
+            latestVersion = parsedRemote.version.trim();
+          }
+        } catch {}
+      }
+      if (upstreamHeadOut && upstreamHeadOut.trim()) {
+        latestHead = upstreamHeadOut.trim();
+      }
+      if (pkgLogOut && pkgLogOut.trim()) {
+        latestSubject = pkgLogOut.trim();
+      } else {
+        const tipLogOut = await execGitAsync(repoRoot, ['log', '-1', '--format=%s', upstreamRef], 1500);
+        if (tipLogOut) latestSubject = tipLogOut.trim();
+      }
+    }
+
+    const hasUpdate = behindCount > 0 && compareSemverStrings(latestVersion, currentVersion) > 0;
+    const diverged = aheadCount > 0 && behindCount > 0;
+    const isDetachedHead = branch === 'HEAD';
+    const canUpgrade = !isDirty && !diverged && !isDetachedHead;
+    const blockReason = isDirty
+      ? 'dirty_working_tree'
+      : isDetachedHead
+        ? 'detached_head'
+        : diverged
+          ? 'branch_diverged'
+          : '';
+    const checkedAt = fetchRemote && allowNetwork ? Date.now() : Number(cached?.checkedAt) || 0;
+
+    if (
+      (fetchRemote && allowNetwork) ||
+      (cached && cached.currentHeadAtCheck && cached.currentHeadAtCheck !== currentHead) ||
+      (cached && Boolean(cached.hasUpdate) !== hasUpdate)
+    ) {
+      try {
+        fs.mkdirSync(stateDir, { recursive: true });
+        writeAtomicUtf8(
+          cacheFile,
+          `${JSON.stringify(
+            {
+              checkedAt: checkedAt || Date.now(),
+              currentHeadAtCheck: currentHead,
+              latestVersion,
+              latestHead,
+              latestSubject,
+              behindCount,
+              aheadCount,
+              hasUpdate
+            },
+            null,
+            2
+          )}\n`
+        );
+      } catch {}
+    }
+
+    return {
+      ok: true,
+      currentVersion,
+      currentHead,
+      branch,
+      isGitRepo: true,
+      isDirty,
+      diverged,
+      hasUpdate,
+      canUpgrade,
+      blockReason,
+      latestVersion,
+      latestHead,
+      latestSubject,
+      behindCount,
+      aheadCount,
+      checkedAt,
+      lastUpgrade
+    };
+  }
+
+  let latestVersion = cached?.latestVersion || currentVersion;
+  let checkedAt = Number(cached?.checkedAt) || 0;
+  let hasUpdate = compareSemverStrings(latestVersion, currentVersion) > 0;
+
+  if (fetchRemote && allowNetwork && typeof fetch === 'function') {
+    try {
+      const instState = readJsonOrFallback(path.join(stateDir, 'install-state.json'), null);
+      const repoMatch = String(instState?.repoUrl || '').match(/github\.com[:/]([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/i);
+      const ghSlug = repoMatch ? repoMatch[1] : 'hongqi7/Anti-Claude';
+      const resp = await fetch(`https://raw.githubusercontent.com/${ghSlug}/main/package.json`, {
+        signal: AbortSignal.timeout(8000)
+      });
+      if (!resp.ok) {
+        return {
+          ok: false,
+          error: `http_${resp.status}`,
+          currentVersion,
+          currentHead: '',
+          branch: '',
+          isGitRepo: false,
+          isDirty: false,
+          diverged: false,
+          hasUpdate,
+          canUpgrade: false,
+          blockReason: 'not_git_checkout',
+          latestVersion,
+          latestHead: '',
+          latestSubject: '',
+          behindCount: hasUpdate ? 1 : 0,
+          aheadCount: 0,
+          checkedAt,
+          lastUpgrade
+        };
+      }
+      const remotePkg = await resp.json();
+      if (remotePkg && typeof remotePkg.version === 'string' && remotePkg.version.trim()) {
+        latestVersion = remotePkg.version.trim();
+      }
+      checkedAt = Date.now();
+      hasUpdate = compareSemverStrings(latestVersion, currentVersion) > 0;
+      try {
+        fs.mkdirSync(stateDir, { recursive: true });
+        writeAtomicUtf8(
+          cacheFile,
+          `${JSON.stringify(
+            {
+              checkedAt,
+              currentHeadAtCheck: '',
+              latestVersion,
+              latestHead: '',
+              latestSubject: '',
+              behindCount: hasUpdate ? 1 : 0,
+              aheadCount: 0,
+              hasUpdate
+            },
+            null,
+            2
+          )}\n`
+        );
+      } catch {}
+    } catch (err) {
+      return {
+        ok: false,
+        error: String(err?.message || err || 'fetch_failed'),
+        currentVersion,
+        currentHead: '',
+        branch: '',
+        isGitRepo: false,
+        isDirty: false,
+        diverged: false,
+        hasUpdate,
+        canUpgrade: false,
+        blockReason: 'not_git_checkout',
+        latestVersion,
+        latestHead: '',
+        latestSubject: '',
+        behindCount: hasUpdate ? 1 : 0,
+        aheadCount: 0,
+        checkedAt,
+        lastUpgrade
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    currentVersion,
+    currentHead: '',
+    branch: '',
+    isGitRepo: false,
+    isDirty: false,
+    diverged: false,
+    hasUpdate,
+    canUpgrade: false,
+    blockReason: 'not_git_checkout',
+    latestVersion,
+    latestHead: '',
+    latestSubject: '',
+    behindCount: hasUpdate ? 1 : 0,
+    aheadCount: 0,
+    checkedAt,
+    lastUpgrade
+  };
+}
+
+async function inspectRepoUpdateStatus(opts = {}) {
+  const isDefault = (!opts.repoRoot || path.resolve(opts.repoRoot) === REPO_ROOT) && (!opts.stateDir || path.resolve(opts.stateDir) === STATE_DIR);
+  if (isDefault && opts.fetchRemote) {
+    if (remoteCheckInFlight) return remoteCheckInFlight;
+    remoteCheckInFlight = inspectRepoUpdateStatusImpl(opts).finally(() => {
+      remoteCheckInFlight = null;
+    });
+    return remoteCheckInFlight;
+  }
+  return inspectRepoUpdateStatusImpl(opts);
+}
+
+async function executeRepoUpgradeImpl({
+  repoRoot = REPO_ROOT,
+  stateDir = STATE_DIR,
+  envOverrides = null,
+  triggerLiveReinject = true
+} = {}) {
+  const status = await inspectRepoUpdateStatusImpl({ repoRoot, stateDir, fetchRemote: false });
+  if (!status.isGitRepo) return { ok: false, error: 'not_git_checkout', status };
+  if (status.isDirty) return { ok: false, error: 'dirty_working_tree', status };
+  if (status.branch === 'HEAD') return { ok: false, error: 'detached_head', status };
+  if (status.diverged) return { ok: false, error: 'branch_diverged', status };
+
+  const installScript = path.join(repoRoot, 'install.mjs');
+  if (!fs.existsSync(installScript)) return { ok: false, error: 'missing_installer', status };
+
+  const daemonScriptPath = path.join(repoRoot, 'core', 'daemon.mjs');
+  const daemonShaBefore = sha256FileSafe(daemonScriptPath);
+
+  const execRes = await new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      [installScript, 'sync-upgrade', '--force', '--ui-upgrade', '--skip-daemon-restart'],
+      {
+        cwd: repoRoot,
+        timeout: 90000,
+        maxBuffer: 2 * 1024 * 1024,
+        encoding: 'utf8',
+        env: envOverrides ? { ...process.env, ...envOverrides } : process.env
+      },
+      (err, stdout, stderr) => {
+        resolve({
+          exitCode: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
+          stdout: String(stdout || ''),
+          stderr: String(stderr || ''),
+          errMsg: err ? String(err.message || err) : ''
+        });
+      }
+    );
+  });
+
+  const out = parseTrailingJsonFromOutput(execRes.stdout);
+  if (execRes.exitCode !== 0 || out?.status === 'failed' || out?.noop) {
+    const stderrLine = execRes.stderr.trim().split(/\r?\n/)[0] || '';
+    const errReason =
+      (out?.validation && out.validation.ok === false ? 'validation_failed' : '') ||
+      out?.reason ||
+      out?.selfPull?.error ||
+      (Array.isArray(out?.critical) && out.critical[0]) ||
+      stderrLine ||
+      execRes.errMsg ||
+      'upgrade_failed';
+    return {
+      ok: false,
+      error: errReason,
+      rolledBack: Boolean(out?.rolledBack),
+      details: out
+    };
+  }
+
+  const afterStatus = await inspectRepoUpdateStatusImpl({ repoRoot, stateDir, fetchRemote: false });
+  const daemonShaAfter = sha256FileSafe(daemonScriptPath);
+  const daemonChanged = Boolean(daemonShaBefore && daemonShaAfter && daemonShaBefore !== daemonShaAfter);
+  const upgraded = compareSemverStrings(afterStatus.currentVersion, status.currentVersion) > 0;
+  const alreadyLatest = !upgraded;
+  const conflicts = Array.isArray(out?.userLayer?.conflicts) ? out.userLayer.conflicts : [];
+  const now = Date.now();
+
+  try {
+    fs.mkdirSync(stateDir, { recursive: true });
+    writeAtomicUtf8(
+      path.join(stateDir, 'update-check.json'),
+      `${JSON.stringify(
+        {
+          checkedAt: now,
+          currentHeadAtCheck: afterStatus.currentHead,
+          latestVersion: afterStatus.currentVersion,
+          latestHead: afterStatus.currentHead,
+          latestSubject: afterStatus.latestSubject || '',
+          behindCount: 0,
+          aheadCount: afterStatus.aheadCount || 0,
+          hasUpdate: false
+        },
+        null,
+        2
+      )}\n`
+    );
+    writeAtomicUtf8(
+      path.join(stateDir, 'upgrade-status.json'),
+      `${JSON.stringify(
+        {
+          state: 'succeeded',
+          finishedAt: now,
+          fromVersion: status.currentVersion,
+          toVersion: afterStatus.currentVersion,
+          fromHead: status.currentHead,
+          toHead: afterStatus.currentHead,
+          alreadyLatest,
+          conflicts,
+          daemonChanged
+        },
+        null,
+        2
+      )}\n`
+    );
+  } catch {}
+
+  if (triggerLiveReinject && path.resolve(repoRoot) === REPO_ROOT) {
+    setTimeout(async () => {
+      try {
+        const changed = rebuildBundleIfNeeded();
+        if (changed) {
+          const tasks = [];
+          for (const [, target] of attachedTargets.entries()) {
+            if (target.hostConfirmed) {
+              tasks.push(target.updateNewDocScript().catch(() => {}));
+              tasks.push(target.injectNow().catch(() => {}));
+            }
+          }
+          if (tasks.length) await Promise.allSettled(tasks);
+        }
+      } catch {}
+      if (daemonChanged) scheduleSelfDaemonRestart();
+    }, 80);
+  }
+
+  return {
+    ok: true,
+    upgraded,
+    alreadyLatest,
+    fromVersion: status.currentVersion,
+    toVersion: afterStatus.currentVersion,
+    fromHead: status.currentHead,
+    toHead: afterStatus.currentHead,
+    conflicts,
+    daemonRestarting: daemonChanged,
+    status: Object.assign({}, afterStatus, { hasUpdate: false, behindCount: 0, checkedAt: now })
+  };
+}
+
+async function executeRepoUpgrade(opts = {}) {
+  const isDefault = (!opts.repoRoot || path.resolve(opts.repoRoot) === REPO_ROOT) && (!opts.stateDir || path.resolve(opts.stateDir) === STATE_DIR);
+  if (isDefault) {
+    if (upgradeInFlightPromise) return upgradeInFlightPromise;
+    upgradeInFlightPromise = executeRepoUpgradeImpl(opts).finally(() => {
+      upgradeInFlightPromise = null;
+    });
+    return upgradeInFlightPromise;
+  }
+  return executeRepoUpgradeImpl(opts);
+}
+
 export async function handleProjectRpcRequest(rawPayload, callerEntry = null, rpcOpts = {}) {
   let req;
   try {
@@ -4544,6 +5077,14 @@ export async function handleProjectRpcRequest(rawPayload, callerEntry = null, rp
     if (action === 'importLocalAgent') {
       const res = await importLocalAgentNative();
       return { reqId, result: res };
+    }
+    if (action === 'getVersionStatus') {
+      const result = await inspectRepoUpdateStatus({ fetchRemote: Boolean(payload?.fetchRemote) });
+      return { reqId, result };
+    }
+    if (action === 'triggerAppUpgrade') {
+      const result = await executeRepoUpgrade();
+      return { reqId, result };
     }
     if (action === 'getOverviewSnapshot') {
       const result = await collectOverviewSnapshotAsync(payload);
@@ -5417,7 +5958,15 @@ function getCachedBootPayload() {
   return cachedBootPayloadBase;
 }
 
-export { attachedTargets, skippedNonHostTargets, sync, rebuildBundleIfNeeded, getCachedBootPayload };
+export {
+  attachedTargets,
+  skippedNonHostTargets,
+  sync,
+  rebuildBundleIfNeeded,
+  getCachedBootPayload,
+  inspectRepoUpdateStatus,
+  executeRepoUpgrade
+};
 
 const isMainModule = (() => {
   try {

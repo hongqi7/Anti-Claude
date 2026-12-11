@@ -24,7 +24,7 @@ const SRC = fs
     'window.__t = { scheduleSync, syncStepStream, dispose, parseAndSlimMetricsPayload, cacheTierForRate, detectCompactStatus, triggerConversationCompact }; })();'
   );
 
-function mount(html, { modules = {}, dict = null, config = null } = {}) {
+function mount(html, { modules = {}, dict = null, config = null, version = undefined, rpcHandler = null } = {}) {
   const dom = new JSDOM(`<!doctype html><body>${html}</body>`, {
     runScripts: 'outside-only',
     url: 'http://127.0.0.1/c/abcd-1234',
@@ -39,9 +39,13 @@ function mount(html, { modules = {}, dict = null, config = null } = {}) {
     return id;
   };
   window.cancelAnimationFrame = (id) => queue.delete(id);
+  if (typeof rpcHandler === 'function') {
+    window.__agProjectCall = (action, payload) => Promise.resolve(rpcHandler(action, payload));
+  }
   const cleanups = [];
   window.ctx = {
     ...(config ? { config } : {}),
+    version,
     modules,
     dict: dict || undefined,
     onCleanup: (fn) => cleanups.push(fn)
@@ -3027,3 +3031,175 @@ test('fileCards: toggle button, scroll close, keyboard nav, thinking exclusion, 
   h.cleanups.forEach((fn) => fn());
   h.close();
 });
+
+test('Settings UI Enhancements shows version card, lights nav update dot, and runs one-click hot upgrade across reload', { skip }, async () => {
+  const rpcCalls = [];
+  let remoteHasUpdate = true;
+  let remoteVersion = '3.1.17';
+  let currentVersion = '3.1.16';
+  let currentHead = 'e97f38d';
+  let nextUpgradeOverride = null;
+
+  const rpcHandler = (action, payload) => {
+    rpcCalls.push({ action, payload });
+    if (action === 'getVersionStatus') {
+      return {
+        ok: true,
+        currentVersion,
+        currentHead,
+        branch: 'main',
+        isGitRepo: true,
+        isDirty: false,
+        diverged: false,
+        hasUpdate: remoteHasUpdate,
+        canUpgrade: true,
+        blockReason: '',
+        latestVersion: remoteHasUpdate ? remoteVersion : currentVersion,
+        latestHead: remoteHasUpdate ? 'a1b2c3d' : currentHead,
+        latestSubject: remoteHasUpdate ? 'feat: live updater card' : '',
+        behindCount: remoteHasUpdate ? 2 : 0,
+        aheadCount: 0,
+        checkedAt: Date.now()
+      };
+    }
+    if (action === 'triggerAppUpgrade') {
+      if (nextUpgradeOverride) {
+        const res = nextUpgradeOverride;
+        nextUpgradeOverride = null;
+        return res;
+      }
+      currentVersion = remoteVersion;
+      currentHead = 'a1b2c3d';
+      remoteHasUpdate = false;
+      return {
+        ok: true,
+        upgraded: true,
+        alreadyLatest: false,
+        fromVersion: '3.1.16',
+        toVersion: currentVersion,
+        fromHead: 'e97f38d',
+        toHead: currentHead,
+        conflicts: [],
+        daemonRestarting: false
+      };
+    }
+    return { ok: true };
+  };
+
+  const h = mount(
+    `
+    <div data-split-root="true">
+      <div>
+        <div data-testid="settings-sidebar">
+          <div class="relative group/nav-item mx-2">
+            <button type="button" data-testid="settings-nav-item-General" class="bg-sidebar-secondary"><span>General</span></button>
+          </div>
+          <div class="relative group/nav-item mx-2">
+            <button type="button" data-testid="settings-nav-item-Appearance" class="hover:bg-sidebar-muted"><span>Appearance</span></button>
+          </div>
+        </div>
+      </div>
+      <div>
+        <div id="settings-right-host"><div id="native-general-pane">Native general content</div></div>
+      </div>
+    </div>
+    `,
+    { version: 'anti-claude-3.1.16', rpcHandler }
+  );
+
+  await new Promise((r) => setTimeout(r, 30));
+  h.flushFrames();
+  await new Promise((r) => setTimeout(r, 30));
+
+  const navBtn = h.doc.querySelector('button[data-testid="settings-nav-item-ClaudeUX"]');
+  assert.ok(navBtn, 'UI Enhancements nav button mounted');
+  assert.equal(navBtn.textContent.trim(), 'UI Enhancements', 'nav dot does not pollute nav button textContent');
+  assert.equal(navBtn.getAttribute('data-has-update'), 'true', 'nav update dot lights up when update is available');
+
+  navBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  const panel = h.doc.getElementById('ag-claude-ux-settings-panel');
+  assert.ok(panel && !panel.hidden, 'settings panel visible');
+  assert.equal(panel.querySelector('[data-ag-cux-ver-pill]').textContent.trim(), 'v3.1.16');
+  assert.match(panel.querySelector('[data-ag-cux-status-badge]').textContent, /v3\.1\.17 available/);
+  assert.match(panel.querySelector('[data-ag-cux-update-desc]').textContent, /feat: live updater card/);
+  const upgradeBtnEn = panel.querySelector('[data-ag-cux-action="upgrade"]');
+  assert.ok(upgradeBtnEn, 'Upgrade Now button rendered when update available');
+  assert.match(upgradeBtnEn.textContent, /Upgrade Now/);
+
+  /* Toggle Chinese UI localization ON -> card & buttons localize while preserving nav dot */
+  panel.querySelector('[data-ag-cux-switch="i18n"]').click();
+  assert.equal(navBtn.textContent.trim(), '界面增强');
+  assert.equal(navBtn.getAttribute('data-has-update'), 'true', 'nav update dot preserved after language toggle');
+  assert.match(panel.querySelector('[data-ag-cux-status-badge]').textContent, /新版本 v3\.1\.17/);
+  const upgradeBtnZh = panel.querySelector('[data-ag-cux-action="upgrade"]');
+  assert.ok(upgradeBtnZh && /立即升级/.test(upgradeBtnZh.textContent));
+
+  /* Click Upgrade Now -> triggers RPC, updates version & clears nav dot */
+  upgradeBtnZh.click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(rpcCalls.some((c) => c.action === 'triggerAppUpgrade'), 'triggerAppUpgrade RPC invoked');
+  assert.equal(navBtn.hasAttribute('data-has-update'), false, 'nav dot cleared after upgrade');
+  assert.equal(panel.querySelector('[data-ag-cux-ver-pill]').textContent.trim(), 'v3.1.17');
+  assert.match(panel.querySelector('[data-ag-cux-status-badge]').textContent, /已热更新至 v3\.1\.17/);
+
+  /* Simulate live CDP hot-re-injection with new bundle -> keeps UI Enhancements panel open on v3.1.17 */
+  h.window.__ag_hot_reloading = true;
+  const oldCleanups = h.cleanups.splice(0, h.cleanups.length);
+  oldCleanups.forEach((fn) => fn());
+  h.window.ctx = {
+    version: 'anti-claude-3.1.17',
+    modules: { i18n: true },
+    onCleanup: (fn) => h.cleanups.push(fn)
+  };
+  h.window.eval(SRC);
+  delete h.window.__ag_hot_reloading;
+  await new Promise((r) => setTimeout(r, 30));
+  h.flushFrames();
+  await new Promise((r) => setTimeout(r, 30));
+
+  const panelAfter = h.doc.getElementById('ag-claude-ux-settings-panel');
+  assert.ok(panelAfter && !panelAfter.hidden, 'UI Enhancements pane stays open seamlessly across hot-reload');
+  assert.equal(panelAfter.querySelector('[data-ag-cux-ver-pill]').textContent.trim(), 'v3.1.17');
+  assert.match(panelAfter.querySelector('[data-ag-cux-status-badge]').textContent, /已热更新至 v3\.1\.17/);
+  const navBtnAfter = h.doc.querySelector('button[data-testid="settings-nav-item-ClaudeUX"]');
+  assert.equal(navBtnAfter.hasAttribute('data-has-update'), false, 'nav dot stays cleared after hot-reload');
+
+  /* Rechecking when backend reports extra commits at the SAME package.json version must stay Up to date */
+  remoteHasUpdate = true;
+  remoteVersion = '3.1.17';
+  const checkBtnAfter = panelAfter.querySelector('[data-ag-cux-action="check-update"]');
+  assert.ok(checkBtnAfter, 'Check for Updates button available after upgrade');
+  checkBtnAfter.click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(navBtnAfter.hasAttribute('data-has-update'), false, 'same package.json version never lights nav dot');
+  assert.equal(panelAfter.querySelector('[data-ag-cux-action="upgrade"]'), null, 'Upgrade Now hidden when package.json version is unchanged');
+  assert.match(panelAfter.querySelector('[data-ag-cux-status-badge]').textContent, /已是最新/);
+
+  /* Master switch pause/resume preserves nav update dot node */
+  remoteHasUpdate = true;
+  remoteVersion = '3.1.18';
+  checkBtnAfter.click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(navBtnAfter.getAttribute('data-has-update'), 'true', 'newer 3.1.18 version lights nav dot');
+  const masterSw = panelAfter.querySelector('[data-ag-cux-master-switch="1"]');
+  assert.ok(masterSw, 'master switch rendered alongside update card');
+  masterSw.click();
+  assert.ok(navBtnAfter.querySelector('[data-ag-cux-nav-dot]'), 'nav dot node survives master pause');
+  assert.equal(navBtnAfter.getAttribute('data-has-update'), 'true', 'nav dot state survives master pause');
+  panelAfter.querySelector('[data-ag-cux-master-switch="1"]').click();
+  assert.ok(navBtnAfter.querySelector('[data-ag-cux-nav-dot]'), 'nav dot node survives master resume');
+
+  /* Validation rollback error renders localized Chinese rollback notice */
+  nextUpgradeOverride = { ok: false, error: 'validation_failed', rolledBack: true };
+  const retryUpBtn = panelAfter.querySelector('[data-ag-cux-action="upgrade"]');
+  assert.ok(retryUpBtn, 'Upgrade Now button visible for 3.1.18');
+  retryUpBtn.click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.match(panelAfter.querySelector('[data-ag-cux-update-desc]').textContent, /语法校验未通过，已自动回滚至原健康版本/);
+
+  h.cleanups.forEach((fn) => fn());
+  assert.equal(h.window.__ag_cux_hot_reopen, undefined, 'standalone dispose never leaks hot_reopen state');
+  h.close();
+});
+
