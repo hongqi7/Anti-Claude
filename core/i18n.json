@@ -1821,5 +1821,8 @@
   "Default (Gemini Pro)": "默认 (Gemini Pro)",
   "Conversation steps": "对话步骤详情",
   "Screen reader mode": "屏幕阅读器模式",
-  "Typeface": "界面字体"
+  "Typeface": "界面字体",
+  "Collapse Plugins": "折叠插件",
+  "Expand Plugins": "展开插件",
+  "Plugins Options": "插件选项"
 }
