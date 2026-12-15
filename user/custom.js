@@ -4704,7 +4704,8 @@
     'orchestratorPick', 'children', 'groups', 'effortIndex', 'orchestratorPlanners', 'orchestratorPlannerIndex',
     'orchestratorDefaultPlanner', 'orchestratorExecutors', 'lockedReason', 'tooltipNote',
     'locked', 'hideThinkingEffort', 'groupedModels', 'modelListFootnote', 'hidePlanAndUsage', 'hasModelIcons',
-    /* v2.40+ */ 'emptyMessage', 'isModePresetsActive', 'showModelQuota'
+    /* v2.40+ */ 'emptyMessage', 'isModePresetsActive', 'showModelQuota',
+    /* v2.41+ */ 'hideHeaderRefresh'
   ]);
   let bypassNativeModelTriggerUntil = 0;
 
@@ -5392,6 +5393,32 @@
           closeClaudeModelPopover();
           return;
         }
+        const refreshBtn = e.target.closest('[data-ag-cm-refresh]');
+        if (refreshBtn) {
+          const btn = activeModelTriggerBtn || findModelTriggerBtn();
+          const api = discoverModelSelectorApi(btn);
+          const svg = refreshBtn.querySelector('svg');
+          if (svg) {
+            svg.classList.remove('ag-cm-spinning');
+            void svg.offsetWidth;
+            svg.classList.add('ag-cm-spinning');
+          }
+          later(() => {
+            if (svg && svg.isConnected) svg.classList.remove('ag-cm-spinning');
+          }, 680);
+          try {
+            if (api && typeof api.refreshModels === 'function') {
+              Promise.resolve(api.refreshModels()).finally(() => {
+                if (modelPopoverOpen) renderModelPopovers();
+              });
+            }
+          } catch {}
+          try {
+            discoverQuotaService(true);
+            fetchQuotaSummary(true);
+          } catch {}
+          return;
+        }
         const subTrigger = e.target.closest('[data-ag-cm-subtrigger]');
         if (subTrigger) {
           if (subTrigger.getAttribute('data-disabled') === 'true') return;
@@ -5760,8 +5787,18 @@
       ? `<div class="ag-cm-note" data-ag-cm-footnote="1">${escapeHtml(rawFootnote)}</div>`
       : '';
 
+    const showHeaderRefresh = api.hideHeaderRefresh !== true && typeof api.refreshModels === 'function';
+    const headerRefreshHtml = showHeaderRefresh
+      ? `<button type="button" class="ag-cm-refresh-btn" data-ag-cm-refresh="1" title="${escapeHtml(
+          L('刷新可用模型与套餐额度', 'Refresh models & plan usage')
+        )}" aria-label="${escapeHtml(L('刷新模型与额度', 'Refresh models & quota'))}"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.4-3.55" stroke-linecap="round"/><path d="M13.4 2.5v2.6h-2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`
+      : '';
+
     const nextMainHtml = `
-      <div class="ag-cm-sec-hdr">${L('模型 · 本次会话', 'Models · This chat')}</div>
+      <div class="ag-cm-sec-hdr${showHeaderRefresh ? ' ag-cm-sec-hdr-row' : ''}">
+        <span>${L('模型 · 本次会话', 'Models · This chat')}</span>
+        ${headerRefreshHtml}
+      </div>
       ${tooltipNoteHtml}
       <div>${primaryRowsHtml}</div>
       <div class="ag-cm-divider"></div>
