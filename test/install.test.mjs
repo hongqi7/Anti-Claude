@@ -332,3 +332,219 @@ test('pure helpers: scheduling, 3-way merge, trailing JSON, semver', async () =>
   assert.ok(m.compareSemver('5.4.0', '5.3.9') > 0);
   assert.equal(m.compareSemver('5.3.0', '5.3.0'), 0);
 });
+
+test('daemon update check and one-click hot upgrade work against a local git remote, block dirty repos, and uninstall cleanly', async () => {
+  const { inspectRepoUpdateStatus, executeRepoUpgrade } = await import(path.join(REPO, 'core', 'daemon.mjs'));
+  const h = makeHome({ withPreExistingUserFiles: false });
+  const gitBase = fs.mkdtempSync(path.join(os.tmpdir(), 'anti-claude-git-upgrade-'));
+  const originDir = path.join(gitBase, 'origin');
+  const cloneDir = path.join(gitBase, 'clone');
+  const gitEnv = {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_NOSYSTEM: '1'
+  };
+  const git = (cwd, args) => {
+    const r = spawnSync('git', ['-C', cwd, '-c', 'user.name=test', '-c', 'user.email=test@example.com', ...args], {
+      encoding: 'utf8',
+      env: gitEnv
+    });
+    assert.equal(r.status, 0, `git ${args.join(' ')} failed: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+
+  try {
+    fs.mkdirSync(originDir, { recursive: true });
+    for (const rel of ['install.mjs', 'package.json', 'core', 'user', 'cli', 'rules']) {
+      fs.cpSync(path.join(REPO, rel), path.join(originDir, rel), { recursive: true });
+    }
+    const pkgPath = path.join(originDir, 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    pkg.version = '3.1.16';
+    fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
+
+    git(originDir, ['init', '-b', 'main']);
+    git(originDir, ['add', '.']);
+    git(originDir, ['commit', '-m', 'chore: initial 3.1.16']);
+
+    const cloneRes = spawnSync('git', ['clone', '--quiet', originDir, cloneDir], { encoding: 'utf8', env: gitEnv });
+    assert.equal(cloneRes.status, 0, cloneRes.stderr);
+
+    const baseEnv = {
+      ...process.env,
+      HOME: h.home,
+      ANTI_CLAUDE_NO_NETWORK: '0',
+      ANTI_CLAUDE_NO_LAUNCHD: '1',
+      ANTI_CLAUDE_NO_CDP: '1',
+      ANTI_CLAUDE_NO_FONTS: '1',
+      ANTI_CLAUDE_NO_CLI: '1',
+      FAKE_VERIFY_OK: '1'
+    };
+
+    const inst = spawnSync(process.execPath, [path.join(cloneDir, 'install.mjs'), 'install'], {
+      encoding: 'utf8',
+      env: baseEnv
+    });
+    assert.equal(inst.status, 0, inst.stderr);
+
+    const stateDir = path.join(h.home, '.gemini', 'antigravity', 'anti-claude');
+
+    /* 1a. Intermediate commit WITHOUT bumping package.json version must NOT report or pull an update */
+    fs.appendFileSync(path.join(originDir, 'user', 'custom.css'), '\n/* remote-unversioned-wip-marker */\n');
+    git(originDir, ['add', 'user/custom.css']);
+    git(originDir, ['commit', '-m', 'chore: intermediate tweak without version bump']);
+
+    const sameVerCheck = await inspectRepoUpdateStatus({
+      repoRoot: cloneDir,
+      stateDir,
+      fetchRemote: true,
+      allowNetwork: true
+    });
+    assert.equal(sameVerCheck.ok, true, JSON.stringify(sameVerCheck));
+    assert.equal(sameVerCheck.currentVersion, '3.1.16');
+    assert.equal(sameVerCheck.latestVersion, '3.1.16');
+    assert.equal(sameVerCheck.behindCount, 1);
+    assert.equal(sameVerCheck.hasUpdate, false, 'same package.json version must not trigger update');
+
+    const sameVerUpgrade = await executeRepoUpgrade({
+      repoRoot: cloneDir,
+      stateDir,
+      triggerLiveReinject: false,
+      envOverrides: baseEnv
+    });
+    assert.equal(sameVerUpgrade.ok, true, JSON.stringify(sameVerUpgrade));
+    assert.equal(sameVerUpgrade.upgraded, false, 'upgrade skips pull when remote package.json version is not newer');
+    assert.equal(sameVerUpgrade.alreadyLatest, true);
+    assert.equal(sameVerUpgrade.toVersion, '3.1.16');
+    assert.doesNotMatch(h.readUser('custom.css'), /remote-unversioned-wip-marker/);
+
+    /* 1b. Push a new 3.1.17 commit to origin -> now version bump triggers update */
+    pkg.version = '3.1.17';
+    fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
+    fs.appendFileSync(path.join(originDir, 'user', 'custom.css'), '\n/* remote-3.1.17-upgrade-marker */\n');
+    git(originDir, ['add', 'package.json', 'user/custom.css']);
+    git(originDir, ['commit', '-m', 'release: bump to 3.1.17']);
+
+    const checkRes = await inspectRepoUpdateStatus({
+      repoRoot: cloneDir,
+      stateDir,
+      fetchRemote: true,
+      allowNetwork: true
+    });
+    assert.equal(checkRes.ok, true, JSON.stringify(checkRes));
+    assert.equal(checkRes.currentVersion, '3.1.16');
+    assert.equal(checkRes.latestVersion, '3.1.17');
+    assert.equal(checkRes.behindCount, 2);
+    assert.equal(checkRes.hasUpdate, true);
+    assert.equal(checkRes.canUpgrade, true);
+    assert.equal(checkRes.latestSubject, 'release: bump to 3.1.17');
+
+    /* 2. Dirty working tree must block upgrade safely without discarding edits */
+    const cloneCss = path.join(cloneDir, 'user', 'custom.css');
+    const origCloneCss = fs.readFileSync(cloneCss, 'utf8');
+    fs.appendFileSync(cloneCss, '\n/* local uncommitted edit */\n');
+    const dirtyCheck = await inspectRepoUpdateStatus({ repoRoot: cloneDir, stateDir, fetchRemote: false });
+    assert.equal(dirtyCheck.isDirty, true);
+    assert.equal(dirtyCheck.canUpgrade, false);
+    assert.equal(dirtyCheck.blockReason, 'dirty_working_tree');
+
+    const dirtyUpgrade = await executeRepoUpgrade({
+      repoRoot: cloneDir,
+      stateDir,
+      triggerLiveReinject: false,
+      envOverrides: baseEnv
+    });
+    assert.equal(dirtyUpgrade.ok, false);
+    assert.equal(dirtyUpgrade.error, 'dirty_working_tree');
+
+    /* 3. Clean working tree upgrades cleanly via --skip-daemon-restart and deploys updated user files */
+    fs.writeFileSync(cloneCss, origCloneCss);
+    const up = await executeRepoUpgrade({
+      repoRoot: cloneDir,
+      stateDir,
+      triggerLiveReinject: false,
+      envOverrides: baseEnv
+    });
+    assert.equal(up.ok, true, JSON.stringify(up));
+    assert.equal(up.upgraded, true);
+    assert.equal(up.fromVersion, '3.1.16');
+    assert.equal(up.toVersion, '3.1.17');
+    assert.match(h.readUser('custom.css'), /remote-3\.1\.17-upgrade-marker/);
+    assert.equal(fs.existsSync(path.join(stateDir, 'upgrade-status.json')), true);
+    assert.equal(fs.existsSync(path.join(stateDir, 'update-check.json')), true);
+
+    const postCheck = await inspectRepoUpdateStatus({ repoRoot: cloneDir, stateDir, fetchRemote: false });
+    assert.equal(postCheck.hasUpdate, false);
+    assert.equal(postCheck.currentVersion, '3.1.17');
+
+    /* 3b. Detached HEAD must be blocked safely without mutating detached pointer */
+    git(cloneDir, ['checkout', '--quiet', '--detach', 'HEAD']);
+    const detachedCheck = await inspectRepoUpdateStatus({ repoRoot: cloneDir, stateDir, fetchRemote: false });
+    assert.equal(detachedCheck.canUpgrade, false);
+    assert.equal(detachedCheck.blockReason, 'detached_head');
+    const detachedUpgrade = await executeRepoUpgrade({
+      repoRoot: cloneDir,
+      stateDir,
+      triggerLiveReinject: false,
+      envOverrides: baseEnv
+    });
+    assert.equal(detachedUpgrade.ok, false);
+    assert.equal(detachedUpgrade.error, 'detached_head');
+    git(cloneDir, ['checkout', '--quiet', 'main']);
+
+    /* 3c. Broken remote syntax release (3.1.18) must fail validation and auto-rollback to 3.1.17 */
+    const originJsPath = path.join(originDir, 'user', 'custom.js');
+    const origOriginJs = fs.readFileSync(originJsPath, 'utf8');
+    pkg.version = '3.1.18';
+    fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
+    fs.writeFileSync(originJsPath, `${origOriginJs}\nfunction broken_syntax( {\n`);
+    git(originDir, ['add', 'package.json', 'user/custom.js']);
+    git(originDir, ['commit', '-m', 'release: broken 3.1.18']);
+
+    const brokenUp = await executeRepoUpgrade({
+      repoRoot: cloneDir,
+      stateDir,
+      triggerLiveReinject: false,
+      envOverrides: baseEnv
+    });
+    assert.equal(brokenUp.ok, false);
+    assert.equal(brokenUp.error, 'validation_failed', JSON.stringify(brokenUp));
+    assert.equal(brokenUp.rolledBack, true);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(cloneDir, 'package.json'), 'utf8')).version, '3.1.17');
+    assert.doesNotMatch(h.readUser('custom.js'), /broken_syntax/);
+
+    /* 3d. Valid 3.1.19 preserves user local edits in user/custom.css and records conflict in incoming/ */
+    const deployedCssPath = h.user('custom.css');
+    fs.appendFileSync(deployedCssPath, '\n/* user-personal-override-marker */\n');
+    fs.writeFileSync(originJsPath, origOriginJs);
+    fs.appendFileSync(path.join(originDir, 'user', 'custom.css'), '\n/* upstream-3.1.19-marker */\n');
+    pkg.version = '3.1.19';
+    fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
+    git(originDir, ['add', 'package.json', 'user/custom.js', 'user/custom.css']);
+    git(originDir, ['commit', '-m', 'release: fixed 3.1.19']);
+
+    const conflictUp = await executeRepoUpgrade({
+      repoRoot: cloneDir,
+      stateDir,
+      triggerLiveReinject: false,
+      envOverrides: baseEnv
+    });
+    assert.equal(conflictUp.ok, true, JSON.stringify(conflictUp));
+    assert.equal(conflictUp.upgraded, true);
+    assert.equal(conflictUp.toVersion, '3.1.19');
+    assert.ok(conflictUp.conflicts.includes('custom.css'), `expected custom.css conflict, got ${JSON.stringify(conflictUp.conflicts)}`);
+    assert.match(h.readUser('custom.css'), /user-personal-override-marker/, 'local user CSS edit preserved');
+    assert.match(fs.readFileSync(path.join(stateDir, 'incoming', 'custom.css'), 'utf8'), /upstream-3\.1\.19-marker/);
+
+    /* 4. Uninstall must remove upgrade-status.json & update-check.json and delete anti-claude dir cleanly */
+    const un = spawnSync(process.execPath, [path.join(cloneDir, 'install.mjs'), 'uninstall'], {
+      encoding: 'utf8',
+      env: baseEnv
+    });
+    assert.equal(un.status, 0, un.stderr);
+    assert.equal(h.exists('.gemini/antigravity/anti-claude'), false, 'uninstall leaves zero state artifacts');
+  } finally {
+    h.cleanup();
+    fs.rmSync(gitBase, { recursive: true, force: true });
+  }
+});
